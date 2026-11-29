@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use callus_core::{
     ContextInfo, EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixSource, FixStatus,
-    FixType, GraphNode, NodeKind, RankedFix, Scope, Scrubber, SearchQuery, ToolEvent, ToolPhase,
-    compute_signature_hash, normalize_error_template,
+    FixType, GraphNode, NodeKind, OsKind, RankedFix, Scope, Scrubber, SearchQuery, ToolEvent,
+    ToolPhase, compute_signature_hash, normalize_error_template,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -275,8 +275,13 @@ impl<S: KnowledgeStore> LearningEngine<S> {
                 && let Some(fix_id) = ep.injected_fix_id.as_deref()
             {
                 suppressed.insert(fix_id.to_owned());
-                // Only penalize the immediately preceding injected hint on immediate repeat failure.
-                if idx == 0 {
+                // Suppression avoids a loop even when there is no evidence the hint was tried.
+                if idx == 0
+                    && self.is_recovery_context(ep, event)
+                    && let Some(command) = event.command_or_input.as_deref()
+                    && let Some(fix) = self.store.get_fix(fix_id).await?
+                    && matches_hint(ep, Some(&fix), command)
+                {
                     let _ = self
                         .store
                         .record_edge_feedback(
@@ -317,46 +322,84 @@ impl<S: KnowledgeStore> LearningEngine<S> {
         };
         self.store.record_episode(&episode).await?;
 
-        // Find the newest matching failure within the recovery window before another success.
-        let matching_failure = recent.iter().find(|ep| {
-            ep.phase == ToolPhase::PostFailure
-                && ep.pattern_id.is_some()
-                && within_window(
-                    &ep.created_at,
-                    &event.timestamp,
-                    self.config.recovery_max_window_secs,
-                )
-                && intents_overlap(ep, event)
-        });
-
-        let Some(failed_ep) = matching_failure else {
-            return Ok(IngestOutcome::RecordedOk);
-        };
-        let Some(pattern_id) = failed_ep.pattern_id.as_deref() else {
+        let Some(command) = event
+            .command_or_input
+            .as_deref()
+            .filter(|input| is_observable(input))
+        else {
             return Ok(IngestOutcome::RecordedOk);
         };
 
-        // Closed-loop positive feedback when a hint was injected on that failure.
-        if let Some(injected_fix_id) = failed_ep.injected_fix_id.as_deref() {
-            self.store
-                .record_edge_feedback(
-                    &format!("err:{pattern_id}"),
-                    EdgeType::ResolvedBy,
-                    &format!("fix:{injected_fix_id}"),
-                    1,
-                    0,
-                    1,
-                    &event.timestamp,
-                )
-                .await?;
-            return Ok(IngestOutcome::Recovered {
-                pattern_id: pattern_id.to_owned(),
-                fix_id: injected_fix_id.to_owned(),
-                confirmed_injected: true,
-            });
+        for (index, failure) in recent.iter().enumerate() {
+            let (ToolPhase::PostFailure, Some(pattern_id)) =
+                (failure.phase, failure.pattern_id.as_deref())
+            else {
+                continue;
+            };
+            if !self.is_recovery_context(failure, event) {
+                continue;
+            }
+
+            let hint = match failure.injected_fix_id.as_deref() {
+                Some(id) => self.store.get_fix(id).await?,
+                None => None,
+            };
+            let attempted_hint = matches_hint(failure, hint.as_ref(), command);
+            if !attempted_hint && !is_retry_of(failure, command) {
+                continue;
+            }
+
+            // A prior recovery for this failure consumes it even when it took a different route.
+            if recent[..index].iter().any(|success| {
+                success.phase == ToolPhase::PostOk
+                    && self.is_recovery_context(success, event)
+                    && success.command_scrubbed.as_deref().is_some_and(|earlier| {
+                        is_observable(earlier)
+                            && (is_retry_of(failure, earlier)
+                                || matches_hint(failure, hint.as_ref(), earlier))
+                    })
+            }) {
+                break;
+            }
+
+            if let Some(fix) = hint.filter(|_| attempted_hint) {
+                let fix_id = fix.id;
+                self.store
+                    .record_edge_feedback(
+                        &format!("err:{pattern_id}"),
+                        EdgeType::ResolvedBy,
+                        &format!("fix:{fix_id}"),
+                        1,
+                        0,
+                        1,
+                        &event.timestamp,
+                    )
+                    .await?;
+                return Ok(IngestOutcome::Recovered {
+                    pattern_id: pattern_id.to_owned(),
+                    fix_id,
+                    confirmed_injected: true,
+                });
+            }
+
+            return self
+                .pair_recovery(pattern_id, failure, event, command)
+                .await;
         }
 
-        self.pair_recovery(pattern_id, failed_ep, event).await
+        Ok(IngestOutcome::RecordedOk)
+    }
+
+    fn is_recovery_context(&self, previous: &Episode, event: &ToolEvent) -> bool {
+        previous.tool_name.eq_ignore_ascii_case(&event.tool_name)
+            && previous.cli == event.cli
+            && previous.os == event.os
+            && previous.shell == event.shell
+            && within_window(
+                &previous.created_at,
+                &event.timestamp,
+                self.config.recovery_max_window_secs,
+            )
     }
 
     async fn pair_recovery(
@@ -364,14 +407,21 @@ impl<S: KnowledgeStore> LearningEngine<S> {
         pattern_id: &str,
         failed_ep: &Episode,
         event: &ToolEvent,
+        command: &str,
     ) -> Result<IngestOutcome, StoreError> {
         let before = failed_ep
             .command_scrubbed
             .as_deref()
             .unwrap_or_default()
             .trim();
-        let after = event.command_or_input.as_deref().unwrap_or_default().trim();
-        if after.is_empty() || before == after {
+        let after = command.trim();
+        if before == after {
+            return Ok(IngestOutcome::RecordedOk);
+        }
+
+        let fix_sig = compute_signature_hash(pattern_id, after);
+        let fix_id = format!("fix-{}", &fix_sig[..16]);
+        if failed_ep.injected_fix_id.as_deref() == Some(fix_id.as_str()) {
             return Ok(IngestOutcome::RecordedOk);
         }
 
@@ -381,8 +431,6 @@ impl<S: KnowledgeStore> LearningEngine<S> {
             .await?
             .map_or(Scope::Personal, |p| p.scope);
 
-        let fix_sig = compute_signature_hash(pattern_id, after);
-        let fix_id = format!("fix-{}", &fix_sig[..16]);
         let summary = build_recovery_summary(event, before, after);
         let fix = Fix {
             id: fix_id.clone(),
@@ -609,41 +657,114 @@ fn within_window(earlier_iso: &str, later_iso: &str, max_secs: i64) -> bool {
     (0..=max_secs).contains(&delta)
 }
 
-fn intents_overlap(failed: &Episode, succeeded: &ToolEvent) -> bool {
-    if !failed.tool_name.eq_ignore_ascii_case(&succeeded.tool_name) {
+fn is_observable(command: &str) -> bool {
+    let command = command.trim();
+    !command.is_empty() && !command.ends_with("...") && !command.contains("<REDACTED:")
+}
+
+fn matches_hint(failure: &Episode, hint: Option<&Fix>, command: &str) -> bool {
+    let actual = command.trim();
+    is_observable(actual)
+        && failure.command_scrubbed.as_deref().map(str::trim) != Some(actual)
+        && hint
+            .and_then(|fix| fix.pattern_after.as_deref())
+            .map(str::trim)
+            == Some(actual)
+}
+
+fn is_retry_of(failure: &Episode, command: &str) -> bool {
+    let Some(before) = failure.command_scrubbed.as_deref().map(str::trim) else {
+        return false;
+    };
+    let after = command.trim();
+    if before == after {
+        return !after.is_empty();
+    }
+    if !is_shell_tool(&failure.tool_name) {
         return false;
     }
-    let Some(before) = failed.command_scrubbed.as_deref() else {
-        return true;
+
+    let (Some((before_exe, before_arg)), Some((after_exe, after_arg))) =
+        (shell_operation(before), shell_operation(after))
+    else {
+        return false;
     };
-    let Some(after) = succeeded.command_or_input.as_deref() else {
-        return true;
+    let same_executable = if failure.os == OsKind::Windows {
+        before_exe.eq_ignore_ascii_case(after_exe)
+    } else {
+        before_exe == after_exe
     };
-    let stem = |cmd: &str| {
-        cmd.split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".exe")
-            .to_ascii_lowercase()
-    };
-    let b_stem = stem(before);
-    let a_stem = stem(after);
-    if !b_stem.is_empty() && b_stem == a_stem {
-        return true;
+    same_executable
+        && ((!before_arg.starts_with(['-', '<', '>']) && before_arg == after_arg)
+            || (before_arg.starts_with("<<")
+                && after_arg == "-c"
+                && heredoc_body(before)
+                    .zip(inline_script(after))
+                    .is_some_and(|(body, script)| body == script)))
+}
+
+fn heredoc_body(command: &str) -> Option<&str> {
+    let (opener, contents) = command.split_once('\n')?;
+    let (_, delimiter) = opener.split_once("<<")?;
+    let delimiter = delimiter.trim();
+    let quoted = unquote(delimiter);
+    let marker = quoted.unwrap_or(delimiter);
+    let (body, terminator) = contents.rsplit_once('\n')?;
+    let body = body.trim_end_matches('\r');
+    if marker.is_empty()
+        || !marker
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || marker != terminator
+        || (quoted.is_none() && body.contains(['$', '`', '\\']))
+    {
+        return None;
     }
-    // Same shell tool with overlapping non-trivial tokens (e.g. target file/script).
-    let tokens = |s: &str| -> HashSet<String> {
-        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
-            .filter(|t| t.len() >= 3)
-            .map(str::to_ascii_lowercase)
-            .collect()
-    };
-    let b_toks = tokens(before);
-    let a_toks = tokens(after);
-    !b_toks.is_disjoint(&a_toks)
+    Some(body)
+}
+
+fn inline_script(command: &str) -> Option<&str> {
+    let (_, args) = command.split_once(char::is_whitespace)?;
+    let arg = args
+        .trim_start()
+        .strip_prefix("-c")?
+        .strip_prefix(char::is_whitespace)?
+        .trim();
+    let body = unquote(arg)?;
+    if arg.starts_with('"') && body.contains(['$', '`', '\\']) {
+        return None;
+    }
+    Some(body)
+}
+
+fn unquote(input: &str) -> Option<&str> {
+    let quote = input.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let value = input.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!value.contains(quote)).then_some(value)
+}
+
+fn shell_operation(command: &str) -> Option<(&str, &str)> {
+    let line = command.lines().next()?;
+    if line.contains([';', '&', '|']) {
+        return None;
+    }
+
+    let mut words = line.split_whitespace();
+    let program = words.next()?.trim_matches(['\'', '"']);
+    let mut argument = words.next()?.trim_matches(['\'', '"']);
+    if argument == "-" {
+        argument = words.next()?.trim_matches(['\'', '"']);
+        if !argument.starts_with("<<") {
+            return None;
+        }
+    }
+    if argument.is_empty()
+        || (line.len() != command.len() && !argument.starts_with("<<"))
+        || words.any(|word| matches!(word, "--help" | "--version"))
+    {
+        return None;
+    }
+    Some((program, argument))
 }
 
 fn is_shell_tool(tool_name: &str) -> bool {

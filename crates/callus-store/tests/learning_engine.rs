@@ -63,7 +63,26 @@ async fn powershell_heredoc_end_to_end_learning_injection_and_feedback() {
     let out1 = engine.ingest_event(&fail1, &scrubber, None).await.unwrap();
     assert!(matches!(out1, IngestOutcome::RecordedFailure { .. }));
 
-    // 2. Session 1: Agent recovers 12s later with `python -c`.
+    let diagnostic = shell_event(
+        "ev-diagnostic",
+        "2026-11-27T10:00:05Z",
+        "sess-1",
+        OsKind::Windows,
+        ShellKind::Pwsh,
+        Some("repo-callus"),
+        ToolPhase::PostOk,
+        r#"python -c "print('diagnostic')""#,
+        None,
+    );
+    assert_eq!(
+        engine
+            .ingest_event(&diagnostic, &scrubber, None)
+            .await
+            .unwrap(),
+        IngestOutcome::RecordedOk
+    );
+
+    // 2. Session 1: Agent retries the same script with `python -c`.
     let ok1 = shell_event(
         "ev-2",
         "2026-11-27T10:00:12Z",
@@ -97,7 +116,7 @@ async fn powershell_heredoc_end_to_end_learning_injection_and_feedback() {
         ShellKind::Pwsh,
         Some("repo-callus"),
         ToolPhase::PostFailure,
-        "python - << 'EOF'\nprint(2)\nEOF",
+        "python - << 'EOF'\nprint(1)\nEOF",
         Some("ParserError: The '<' operator is reserved for future use."),
     );
     let out3 = engine.ingest_event(&fail2, &scrubber, None).await.unwrap();
@@ -119,7 +138,7 @@ async fn powershell_heredoc_end_to_end_learning_injection_and_feedback() {
         ShellKind::Pwsh,
         Some("repo-callus"),
         ToolPhase::PostOk,
-        r#"python -c "print(2)""#,
+        r#"python -c "print(1)""#,
         None,
     );
     let out4 = engine.ingest_event(&ok2, &scrubber, None).await.unwrap();
@@ -134,6 +153,160 @@ async fn powershell_heredoc_end_to_end_learning_injection_and_feedback() {
     let fixes = engine.store().fixes_for_pattern(&pattern_id).await.unwrap();
     assert_eq!(fixes[0].edge.worked_count, 2);
     assert_eq!(fixes[0].edge.failed_count, 0);
+}
+
+fn git_event(id: &str, session: &str, phase: ToolPhase, command: &str) -> ToolEvent {
+    shell_event(
+        id,
+        "2026-11-27T10:00:00Z",
+        session,
+        OsKind::Linux,
+        ShellKind::Bash,
+        Some("repo-callus"),
+        phase,
+        command,
+        (phase == ToolPhase::PostFailure).then_some("fatal: unable to access remote"),
+    )
+}
+
+#[tokio::test]
+async fn unrelated_success_is_not_a_recovery() {
+    let engine = LearningEngine::new(
+        SqliteStore::open_in_memory(4).unwrap(),
+        EngineConfig::default(),
+    );
+    let scrubber = Scrubber::new(&ScrubberConfig::default()).unwrap();
+    let fail = git_event("fail", "s1", ToolPhase::PostFailure, "git fetch origin");
+    let IngestOutcome::RecordedFailure { pattern } =
+        engine.ingest_event(&fail, &scrubber, None).await.unwrap()
+    else {
+        panic!("expected recorded failure");
+    };
+
+    let status = git_event("status", "s1", ToolPhase::PostOk, "git status");
+    assert_eq!(
+        engine.ingest_event(&status, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
+    assert_eq!(
+        engine.store().fixes_for_pattern(&pattern.id).await.unwrap(),
+        []
+    );
+
+    let retry = git_event("retry", "s1", ToolPhase::PostOk, "git fetch upstream");
+    assert!(matches!(
+        engine.ingest_event(&retry, &scrubber, None).await.unwrap(),
+        IngestOutcome::Recovered {
+            confirmed_injected: false,
+            ..
+        }
+    ));
+
+    let later = git_event("later", "s1", ToolPhase::PostOk, "git fetch backup");
+    assert_eq!(
+        engine.ingest_event(&later, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
+}
+
+#[tokio::test]
+async fn alternative_retry_does_not_credit_the_injected_hint() {
+    let engine = LearningEngine::new(
+        SqliteStore::open_in_memory(4).unwrap(),
+        EngineConfig::default(),
+    );
+    let scrubber = Scrubber::new(&ScrubberConfig::default()).unwrap();
+    let fail = git_event("fail", "s1", ToolPhase::PostFailure, "git fetch origin");
+    engine.ingest_event(&fail, &scrubber, None).await.unwrap();
+    let retry = git_event("retry", "s1", ToolPhase::PostOk, "git fetch upstream");
+    let IngestOutcome::Recovered {
+        pattern_id, fix_id, ..
+    } = engine.ingest_event(&retry, &scrubber, None).await.unwrap()
+    else {
+        panic!("expected learned recovery");
+    };
+    // An explicitly reported or imported hint can replace the command with a different tool.
+    let mut hint = engine.store().get_fix(&fix_id).await.unwrap().unwrap();
+    hint.pattern_after = Some("gh repo sync".to_owned());
+    engine.store().upsert_fix(&hint).await.unwrap();
+
+    let fail = git_event(
+        "fail-again",
+        "s2",
+        ToolPhase::PostFailure,
+        "git fetch origin",
+    );
+    assert!(matches!(
+        engine.ingest_event(&fail, &scrubber, None).await.unwrap(),
+        IngestOutcome::HintInjected { .. }
+    ));
+    let alternate = git_event("alternate", "s2", ToolPhase::PostOk, "git fetch backup");
+    assert!(matches!(
+        engine
+            .ingest_event(&alternate, &scrubber, None)
+            .await
+            .unwrap(),
+        IngestOutcome::Recovered {
+            confirmed_injected: false,
+            ..
+        }
+    ));
+    let later = git_event("later", "s2", ToolPhase::PostOk, "gh repo sync");
+    assert_eq!(
+        engine.ingest_event(&later, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
+    let fixes = engine.store().fixes_for_pattern(&pattern_id).await.unwrap();
+    assert_eq!(fixes.len(), 2);
+    assert_eq!(
+        fixes
+            .iter()
+            .find(|entry| entry.fix.id == fix_id)
+            .unwrap()
+            .edge
+            .worked_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn redacted_replacement_is_recorded_without_automatic_recovery_credit() {
+    let store = SqliteStore::open_in_memory(4).unwrap();
+    let engine = LearningEngine::new(store, EngineConfig::default());
+    let scrubber = Scrubber::new(&ScrubberConfig::default()).unwrap();
+    let fail = git_event("fail", "s1", ToolPhase::PostFailure, "git fetch origin");
+    let IngestOutcome::RecordedFailure { pattern } =
+        engine.ingest_event(&fail, &scrubber, None).await.unwrap()
+    else {
+        panic!("expected recorded failure");
+    };
+    let retry = git_event(
+        "retry",
+        "s1",
+        ToolPhase::PostOk,
+        "git fetch http://10.0.0.1/example",
+    );
+    assert_eq!(
+        engine.ingest_event(&retry, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
+    assert_eq!(
+        engine.store().fixes_for_pattern(&pattern.id).await.unwrap(),
+        []
+    );
+    let episodes = engine
+        .store()
+        .recent_session_episodes("s1", 2)
+        .await
+        .unwrap();
+    assert_eq!(episodes[0].id, "retry");
+    assert!(
+        episodes[0]
+            .command_scrubbed
+            .as_deref()
+            .unwrap()
+            .contains("<REDACTED:IP>")
+    );
 }
 
 #[tokio::test]
@@ -152,7 +325,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-a"),
         ToolPhase::PostFailure,
-        "python - << 'EOF'",
+        "python - << 'EOF'\nprint('ok')\nEOF",
         Some("ParserError: The '<' operator is reserved for future use."),
     );
     engine.ingest_event(&f_a, &scrubber, None).await.unwrap();
@@ -164,7 +337,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-a"),
         ToolPhase::PostOk,
-        r#"python -c "ok""#,
+        r#"python -c "print('ok')""#,
         None,
     );
     let IngestOutcome::Recovered { pattern_id, .. } =
@@ -215,7 +388,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-b"),
         ToolPhase::PostFailure,
-        "python - << 'EOF'",
+        "python - << 'EOF'\nprint('ok')\nEOF",
         Some("ParserError: The '<' operator is reserved for future use."),
     );
     let out_b = engine.ingest_event(&f_b, &scrubber, None).await.unwrap();
@@ -260,12 +433,12 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
 }
 
 #[tokio::test]
-async fn negative_feedback_demotes_broken_hint_and_suppresses_injection_loop() {
+async fn repeating_failure_suppresses_hint_and_only_penalizes_an_attempt() {
     let store = SqliteStore::open_in_memory(4).unwrap();
     let engine = LearningEngine::new(store, EngineConfig::default());
     let scrubber = Scrubber::new(&ScrubberConfig::default()).unwrap();
 
-    // Seed a 1/0 candidate fix.
+    // Both invocations can hit the same error when the manifest is temporarily inaccessible.
     let f1 = shell_event(
         "f1",
         "2026-11-27T10:00:00Z",
@@ -275,7 +448,7 @@ async fn negative_feedback_demotes_broken_hint_and_suppresses_injection_loop() {
         None,
         ToolPhase::PostFailure,
         "cargo test --bad-flag",
-        Some("error: unexpected argument '--bad-flag' found"),
+        Some("error: failed to read manifest"),
     );
     engine.ingest_event(&f1, &scrubber, None).await.unwrap();
     let ok1 = shell_event(
@@ -306,15 +479,14 @@ async fn negative_feedback_demotes_broken_hint_and_suppresses_injection_loop() {
         None,
         ToolPhase::PostFailure,
         "cargo test --bad-flag",
-        Some("error: unexpected argument '--bad-flag' found"),
+        Some("error: failed to read manifest"),
     );
     assert!(matches!(
         engine.ingest_event(&f2, &scrubber, None).await.unwrap(),
         IngestOutcome::HintInjected { .. }
     ));
 
-    // Session 2: immediately fails with the SAME error -> failed_count increments and
-    // the same hint is NOT re-injected in a loop!
+    // The original command fails again. Suppress the hint without penalizing it.
     let f3 = shell_event(
         "f3",
         "2026-11-27T10:01:08Z",
@@ -324,10 +496,32 @@ async fn negative_feedback_demotes_broken_hint_and_suppresses_injection_loop() {
         None,
         ToolPhase::PostFailure,
         "cargo test --bad-flag",
-        Some("error: unexpected argument '--bad-flag' found"),
+        Some("error: failed to read manifest"),
     );
     assert!(matches!(
         engine.ingest_event(&f3, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedFailure { .. }
+    ));
+    let fixes = engine.store().fixes_for_pattern(&pattern_id).await.unwrap();
+    assert_eq!(fixes[0].edge.failed_count, 0);
+
+    let mut fail = f2;
+    fail.session_id = "s3".to_owned();
+    fail.event_id = "f4".to_owned();
+    assert!(matches!(
+        engine.ingest_event(&fail, &scrubber, None).await.unwrap(),
+        IngestOutcome::HintInjected { .. }
+    ));
+
+    let mut attempted = fail;
+    attempted.event_id = "f5".to_owned();
+    attempted.timestamp = "2026-11-27T10:01:08Z".to_owned();
+    attempted.command_or_input = Some("cargo test --workspace".to_owned());
+    assert!(matches!(
+        engine
+            .ingest_event(&attempted, &scrubber, None)
+            .await
+            .unwrap(),
         IngestOutcome::RecordedFailure { .. }
     ));
 
