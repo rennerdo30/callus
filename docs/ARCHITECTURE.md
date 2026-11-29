@@ -120,8 +120,8 @@ EMBEDDING_TIMEOUT_MS=1500              # Strict timeout so hooks/queries never s
 Callus collects likely recoveries from tool hooks.
 1. Tool call `T1` fails (non-zero exit code or error payload) in session `S`.
 2. Callus records a scrubbed episode and creates or matches an `ErrorPattern` node.
-3. After a success, Callus checks the last three recorded episodes in the same session, within 180 seconds by default. To learn a shell recovery, it looks for a changed command with the same executable and first positional argument. It also recognizes a heredoc retry that passes the script with `-c`.
-4. Callus creates or reinforces a candidate `(ErrorPattern) -[:RESOLVED_BY]-> (Fix)` for that retry. For example, `git status` succeeding after `git fetch` fails is recorded as a successful tool event without creating a fix. A prior success for the same operation ends the search for an earlier failure.
+3. After a success, Callus checks the last three recorded episodes in the same session, within 180 seconds by default. To learn a shell recovery, it looks for a changed command with the same executable and first positional argument. It also recognizes simple heredoc retries that pass the same script body with `-c`.
+4. Callus creates or reinforces a candidate `(ErrorPattern) -[:RESOLVED_BY]-> (Fix)` for that retry. For example, `git status` after a failed `git fetch` is recorded as a successful tool event. If an earlier success already resolved the failure through a relevant retry or the injected replacement, Callus moves on. A replacement with a redaction placeholder is kept in the event history without automatic recovery credit.
 
 ### 5.2 Closed-Loop Feedback on Injected Hints
 1. When `PostToolUseFailure` fires and Callus injects a candidate `Fix` into `additionalContext`, Callus records `injected_fix_id` for that session.

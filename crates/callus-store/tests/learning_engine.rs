@@ -63,7 +63,26 @@ async fn powershell_heredoc_end_to_end_learning_injection_and_feedback() {
     let out1 = engine.ingest_event(&fail1, &scrubber, None).await.unwrap();
     assert!(matches!(out1, IngestOutcome::RecordedFailure { .. }));
 
-    // 2. Session 1: Agent recovers 12s later with `python -c`.
+    let diagnostic = shell_event(
+        "ev-diagnostic",
+        "2026-11-27T10:00:05Z",
+        "sess-1",
+        OsKind::Windows,
+        ShellKind::Pwsh,
+        Some("repo-callus"),
+        ToolPhase::PostOk,
+        r#"python -c "print('diagnostic')""#,
+        None,
+    );
+    assert_eq!(
+        engine
+            .ingest_event(&diagnostic, &scrubber, None)
+            .await
+            .unwrap(),
+        IngestOutcome::RecordedOk
+    );
+
+    // 2. Session 1: Agent retries the same script with `python -c`.
     let ok1 = shell_event(
         "ev-2",
         "2026-11-27T10:00:12Z",
@@ -206,6 +225,10 @@ async fn alternative_retry_does_not_credit_the_injected_hint() {
     else {
         panic!("expected learned recovery");
     };
+    // An explicitly reported or imported hint can replace the command with a different tool.
+    let mut hint = engine.store().get_fix(&fix_id).await.unwrap().unwrap();
+    hint.pattern_after = Some("gh repo sync".to_owned());
+    engine.store().upsert_fix(&hint).await.unwrap();
 
     let fail = git_event(
         "fail-again",
@@ -228,6 +251,11 @@ async fn alternative_retry_does_not_credit_the_injected_hint() {
             ..
         }
     ));
+    let later = git_event("later", "s2", ToolPhase::PostOk, "gh repo sync");
+    assert_eq!(
+        engine.ingest_event(&later, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
     let fixes = engine.store().fixes_for_pattern(&pattern_id).await.unwrap();
     assert_eq!(fixes.len(), 2);
     assert_eq!(
@@ -238,6 +266,46 @@ async fn alternative_retry_does_not_credit_the_injected_hint() {
             .edge
             .worked_count,
         1
+    );
+}
+
+#[tokio::test]
+async fn redacted_replacement_is_recorded_without_automatic_recovery_credit() {
+    let store = SqliteStore::open_in_memory(4).unwrap();
+    let engine = LearningEngine::new(store, EngineConfig::default());
+    let scrubber = Scrubber::new(&ScrubberConfig::default()).unwrap();
+    let fail = git_event("fail", "s1", ToolPhase::PostFailure, "git fetch origin");
+    let IngestOutcome::RecordedFailure { pattern } =
+        engine.ingest_event(&fail, &scrubber, None).await.unwrap()
+    else {
+        panic!("expected recorded failure");
+    };
+    let retry = git_event(
+        "retry",
+        "s1",
+        ToolPhase::PostOk,
+        "git fetch http://10.0.0.1/example",
+    );
+    assert_eq!(
+        engine.ingest_event(&retry, &scrubber, None).await.unwrap(),
+        IngestOutcome::RecordedOk
+    );
+    assert_eq!(
+        engine.store().fixes_for_pattern(&pattern.id).await.unwrap(),
+        []
+    );
+    let episodes = engine
+        .store()
+        .recent_session_episodes("s1", 2)
+        .await
+        .unwrap();
+    assert_eq!(episodes[0].id, "retry");
+    assert!(
+        episodes[0]
+            .command_scrubbed
+            .as_deref()
+            .unwrap()
+            .contains("<REDACTED:IP>")
     );
 }
 
@@ -257,7 +325,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-a"),
         ToolPhase::PostFailure,
-        "python - << 'EOF'",
+        "python - << 'EOF'\nprint('ok')\nEOF",
         Some("ParserError: The '<' operator is reserved for future use."),
     );
     engine.ingest_event(&f_a, &scrubber, None).await.unwrap();
@@ -269,7 +337,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-a"),
         ToolPhase::PostOk,
-        r#"python -c "ok""#,
+        r#"python -c "print('ok')""#,
         None,
     );
     let IngestOutcome::Recovered { pattern_id, .. } =
@@ -320,7 +388,7 @@ async fn strict_repo_isolation_and_automatic_cross_repo_promotion() {
         ShellKind::Pwsh,
         Some("repo-b"),
         ToolPhase::PostFailure,
-        "python - << 'EOF'",
+        "python - << 'EOF'\nprint('ok')\nEOF",
         Some("ParserError: The '<' operator is reserved for future use."),
     );
     let out_b = engine.ingest_event(&f_b, &scrubber, None).await.unwrap();
