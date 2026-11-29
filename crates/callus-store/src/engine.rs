@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use callus_core::{
     ContextInfo, EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixSource, FixStatus,
-    FixType, GraphNode, NodeKind, RankedFix, Scope, Scrubber, SearchQuery, ToolEvent, ToolPhase,
-    compute_signature_hash, normalize_error_template,
+    FixType, GraphNode, NodeKind, OsKind, RankedFix, Scope, Scrubber, SearchQuery, ToolEvent,
+    ToolPhase, compute_signature_hash, normalize_error_template,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -275,8 +275,11 @@ impl<S: KnowledgeStore> LearningEngine<S> {
                 && let Some(fix_id) = ep.injected_fix_id.as_deref()
             {
                 suppressed.insert(fix_id.to_owned());
-                // Only penalize the immediately preceding injected hint on immediate repeat failure.
-                if idx == 0 {
+                // Suppression avoids a loop even when there is no evidence the hint was tried.
+                if idx == 0
+                    && self.is_recovery_context(ep, event)
+                    && self.hint_was_attempted(fix_id, ep, event).await?
+                {
                     let _ = self
                         .store
                         .record_edge_feedback(
@@ -317,46 +320,87 @@ impl<S: KnowledgeStore> LearningEngine<S> {
         };
         self.store.record_episode(&episode).await?;
 
-        // Find the newest matching failure within the recovery window before another success.
-        let matching_failure = recent.iter().find(|ep| {
-            ep.phase == ToolPhase::PostFailure
-                && ep.pattern_id.is_some()
-                && within_window(
-                    &ep.created_at,
-                    &event.timestamp,
-                    self.config.recovery_max_window_secs,
-                )
-                && intents_overlap(ep, event)
-        });
+        for previous in &recent {
+            if !self.is_recovery_context(previous, event) {
+                continue;
+            }
 
-        let Some(failed_ep) = matching_failure else {
-            return Ok(IngestOutcome::RecordedOk);
-        };
-        let Some(pattern_id) = failed_ep.pattern_id.as_deref() else {
-            return Ok(IngestOutcome::RecordedOk);
-        };
+            let same_operation = is_retry_of(previous, event);
+            if previous.phase == ToolPhase::PostOk && same_operation {
+                break;
+            }
 
-        // Closed-loop positive feedback when a hint was injected on that failure.
-        if let Some(injected_fix_id) = failed_ep.injected_fix_id.as_deref() {
-            self.store
-                .record_edge_feedback(
-                    &format!("err:{pattern_id}"),
-                    EdgeType::ResolvedBy,
-                    &format!("fix:{injected_fix_id}"),
-                    1,
-                    0,
-                    1,
-                    &event.timestamp,
-                )
-                .await?;
-            return Ok(IngestOutcome::Recovered {
-                pattern_id: pattern_id.to_owned(),
-                fix_id: injected_fix_id.to_owned(),
-                confirmed_injected: true,
-            });
+            let (ToolPhase::PostFailure, Some(pattern_id)) =
+                (previous.phase, previous.pattern_id.as_deref())
+            else {
+                continue;
+            };
+
+            if let Some(fix_id) = previous.injected_fix_id.as_deref()
+                && self.hint_was_attempted(fix_id, previous, event).await?
+            {
+                self.store
+                    .record_edge_feedback(
+                        &format!("err:{pattern_id}"),
+                        EdgeType::ResolvedBy,
+                        &format!("fix:{fix_id}"),
+                        1,
+                        0,
+                        1,
+                        &event.timestamp,
+                    )
+                    .await?;
+                return Ok(IngestOutcome::Recovered {
+                    pattern_id: pattern_id.to_owned(),
+                    fix_id: fix_id.to_owned(),
+                    confirmed_injected: true,
+                });
+            }
+
+            if same_operation {
+                return self.pair_recovery(pattern_id, previous, event).await;
+            }
         }
 
-        self.pair_recovery(pattern_id, failed_ep, event).await
+        Ok(IngestOutcome::RecordedOk)
+    }
+
+    fn is_recovery_context(&self, previous: &Episode, event: &ToolEvent) -> bool {
+        previous.tool_name.eq_ignore_ascii_case(&event.tool_name)
+            && previous.cli == event.cli
+            && previous.os == event.os
+            && previous.shell == event.shell
+            && within_window(
+                &previous.created_at,
+                &event.timestamp,
+                self.config.recovery_max_window_secs,
+            )
+    }
+
+    async fn hint_was_attempted(
+        &self,
+        fix_id: &str,
+        failure: &Episode,
+        event: &ToolEvent,
+    ) -> Result<bool, StoreError> {
+        let Some(actual) = event.command_or_input.as_deref().map(str::trim) else {
+            return Ok(false);
+        };
+        if actual.is_empty()
+            || actual.ends_with("...")
+            || actual.contains("<REDACTED:")
+            || failure.command_scrubbed.as_deref().map(str::trim) == Some(actual)
+        {
+            return Ok(false);
+        }
+
+        // Some hints have prose only. Those can still receive explicit feedback via MCP.
+        Ok(self
+            .store
+            .get_fix(fix_id)
+            .await?
+            .and_then(|fix| fix.pattern_after)
+            .is_some_and(|expected| expected.trim() == actual))
     }
 
     async fn pair_recovery(
@@ -609,41 +653,57 @@ fn within_window(earlier_iso: &str, later_iso: &str, max_secs: i64) -> bool {
     (0..=max_secs).contains(&delta)
 }
 
-fn intents_overlap(failed: &Episode, succeeded: &ToolEvent) -> bool {
-    if !failed.tool_name.eq_ignore_ascii_case(&succeeded.tool_name) {
+fn is_retry_of(previous: &Episode, event: &ToolEvent) -> bool {
+    let (Some(before), Some(after)) = (
+        previous.command_scrubbed.as_deref().map(str::trim),
+        event.command_or_input.as_deref().map(str::trim),
+    ) else {
+        return false;
+    };
+    if before == after {
+        return !after.is_empty();
+    }
+    if !is_shell_tool(&event.tool_name) {
         return false;
     }
-    let Some(before) = failed.command_scrubbed.as_deref() else {
-        return true;
+
+    let (Some((before_exe, before_arg)), Some((after_exe, after_arg))) =
+        (shell_operation(before), shell_operation(after))
+    else {
+        return false;
     };
-    let Some(after) = succeeded.command_or_input.as_deref() else {
-        return true;
+    let same_executable = if event.os == OsKind::Windows {
+        before_exe.eq_ignore_ascii_case(after_exe)
+    } else {
+        before_exe == after_exe
     };
-    let stem = |cmd: &str| {
-        cmd.split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".exe")
-            .to_ascii_lowercase()
-    };
-    let b_stem = stem(before);
-    let a_stem = stem(after);
-    if !b_stem.is_empty() && b_stem == a_stem {
-        return true;
+    same_executable
+        && ((!before_arg.starts_with(['-', '<', '>']) && before_arg == after_arg)
+            || (before_arg.starts_with("<<") && after_arg == "-c"))
+}
+
+fn shell_operation(command: &str) -> Option<(&str, &str)> {
+    let line = command.lines().next()?;
+    if line.contains([';', '&', '|']) {
+        return None;
     }
-    // Same shell tool with overlapping non-trivial tokens (e.g. target file/script).
-    let tokens = |s: &str| -> HashSet<String> {
-        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
-            .filter(|t| t.len() >= 3)
-            .map(str::to_ascii_lowercase)
-            .collect()
-    };
-    let b_toks = tokens(before);
-    let a_toks = tokens(after);
-    !b_toks.is_disjoint(&a_toks)
+
+    let mut words = line.split_whitespace();
+    let program = words.next()?.trim_matches(['\'', '"']);
+    let mut argument = words.next()?.trim_matches(['\'', '"']);
+    if argument == "-" {
+        argument = words.next()?.trim_matches(['\'', '"']);
+        if !argument.starts_with("<<") {
+            return None;
+        }
+    }
+    if argument.is_empty()
+        || (line.len() != command.len() && !argument.starts_with("<<"))
+        || words.any(|word| matches!(word, "--help" | "--version"))
+    {
+        return None;
+    }
+    Some((program, argument))
 }
 
 fn is_shell_tool(tool_name: &str) -> bool {

@@ -117,18 +117,17 @@ EMBEDDING_TIMEOUT_MS=1500              # Strict timeout so hooks/queries never s
 ## 5. Self-Learning Engine
 
 ### 5.1 Automatic Failure → Recovery Pairing
-Agents rarely remember to self-report mistakes via an MCP tool. Callus captures the real ground-truth signal automatically:
+Callus collects likely recoveries from tool hooks.
 1. Tool call `T1` fails (non-zero exit code or error payload) in session `S`.
-2. Callus records an episode in `raw_events` (scrubbed) and creates/matches an `ErrorPattern` node.
-3. Within the next `N` turns (default: `3`) or `T` seconds (default: `180s`) in session `S`, if a tool call `T2` with overlapping intent (same tool, target file, command stem, or working directory) **succeeds**:
-   - Callus extracts the **delta** (`failed_cmd → working_cmd` or `failed_pattern → recovery_pattern`).
-   - It creates or reinforces `(ErrorPattern) -[:RESOLVED_BY]-> (Fix)` with provenance tied to `(OS, shell, CLI, model, repo)`.
+2. Callus records a scrubbed episode and creates or matches an `ErrorPattern` node.
+3. After a success, Callus checks the last three recorded episodes in the same session, within 180 seconds by default. To learn a shell recovery, it looks for a changed command with the same executable and first positional argument. It also recognizes a heredoc retry that passes the script with `-c`.
+4. Callus creates or reinforces a candidate `(ErrorPattern) -[:RESOLVED_BY]-> (Fix)` for that retry. For example, `git status` succeeding after `git fetch` fails is recorded as a successful tool event without creating a fix. A prior success for the same operation ends the search for an earlier failure.
 
 ### 5.2 Closed-Loop Feedback on Injected Hints
 1. When `PostToolUseFailure` fires and Callus injects a candidate `Fix` into `additionalContext`, Callus records `injected_fix_id` for that session.
-2. If the very next tool call succeeds → increment `worked_count` on the `RESOLVED_BY` edge.
-3. If the next tool call fails with the same error signature → increment `failed_count` and avoid re-injecting the same hint in a loop.
-4. Confidence is computed via **Wilson score lower bound** so 1 lucky hit never outranks a battle-tested fix with 25/26 successes.
+2. Automatic feedback requires the retry to match the fix's recorded replacement input. A different successful retry may be learned as a separate candidate.
+3. If the next tool call fails with the same error signature, Callus suppresses the hint to avoid a loop. It increments `failed_count` only when that call used the recorded replacement input.
+4. Use `callus_feedback` to confirm adapted commands or fixes with prose guidance. Callus uses the **Wilson score lower bound** to account for sample size in its confidence score.
 
 ### 5.3 Hybrid Retrieval (Vector + BM25 → Graph Expansion)
 1. **Candidate generation:** Run `BM25` (`FTS5` / `tsvector`) + `Vector` (`sqlite-vec` / `pgvector`) and fuse with **Reciprocal Rank Fusion (RRF)**, plus exact normalized error-signature match boost.
