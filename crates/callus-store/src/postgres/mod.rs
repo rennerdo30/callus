@@ -12,7 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use callus_core::{
-    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, Scope,
+    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode,
+    SHELL_TOOL_ALIASES, Scope,
 };
 use sqlx::{
     PgPool, Row as _,
@@ -22,8 +23,8 @@ use sqlx::{
 use migrations::apply_migrations;
 
 use crate::{
-    Bm25Hit, EdgeDirection, FixCandidate, KnowledgeStore, Neighbor, OutboxEntry, StoreError,
-    VectorHit,
+    Bm25Hit, EdgeDirection, FixCandidate, GuardContext, KnowledgeStore, Neighbor, OutboxEntry,
+    StoreError, VectorHit,
 };
 
 /// Central PostgreSQL store backed by `sqlx` + `pgvector` + `tsvector`/`pg_trgm`.
@@ -523,7 +524,11 @@ impl KnowledgeStore for PgStore {
         Ok(())
     }
 
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError> {
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        ctx: Option<&GuardContext>,
+    ) -> Result<Vec<Fix>, StoreError> {
         let rows = sqlx::query(
             "SELECT DISTINCT f.id, f.summary, f.fix_type, f.pattern_before, f.pattern_after, \
                              f.guard_regex, f.status, f.scope, f.source, f.created_at, f.updated_at \
@@ -545,9 +550,56 @@ impl KnowledgeStore for PgStore {
                        ) \
                    ) \
                ) \
+               AND ( \
+                   $2::text IS NULL \
+                   OR NOT EXISTS ( \
+                       SELECT 1 \
+                       FROM graph_edges r \
+                       JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
+                       WHERE r.edge_type = 'RESOLVED_BY' \
+                         AND r.dst_id = ('fix:' || f.id) \
+                         AND r.src_id LIKE 'err:%' \
+                   ) \
+                   OR EXISTS ( \
+                       SELECT 1 \
+                       FROM graph_edges r \
+                       JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
+                       WHERE r.edge_type = 'RESOLVED_BY' \
+                         AND r.dst_id = ('fix:' || f.id) \
+                         AND r.src_id LIKE 'err:%' \
+                         AND ( \
+                             lower(p.tool_name) = $4::text \
+                             OR ( \
+                                 $4::text = ANY($5::text[]) \
+                                 AND lower(p.tool_name) = ANY($5::text[]) \
+                             ) \
+                         ) \
+                         AND ( \
+                             NOT EXISTS ( \
+                                 SELECT 1 \
+                                 FROM graph_edges o \
+                                 JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                                 WHERE o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                             ) \
+                             OR EXISTS ( \
+                                 SELECT 1 \
+                                 FROM graph_edges o \
+                                 JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                                 WHERE o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                                   AND n.props_json->>'os' = $2 \
+                                   AND n.props_json->>'shell' = $3::text \
+                             ) \
+                         ) \
+                   ) \
+               ) \
              ORDER BY f.updated_at DESC",
         )
         .bind(repo_hash)
+        .bind(ctx.map(|c| c.os.as_str()))
+        .bind(ctx.map(|c| c.shell.as_str()))
+        .bind(ctx.map(|c| c.tool_name.as_str()))
+        // Patterns reported before tool names were normalized may say `Bash` for `shell`.
+        .bind(SHELL_TOOL_ALIASES)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_fix).collect()

@@ -250,7 +250,7 @@ async fn overview(State(state): State<AppState>) -> Response {
         Ok(p) => p.len(),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let guards = match store.list_active_guards(None).await {
+    let guards = match store.list_active_guards(None, None).await {
         Ok(g) => g.len(),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -498,7 +498,7 @@ async fn export_rules(
             let guards = match state
                 .engine
                 .store()
-                .list_active_guards(params.repo_hash.as_deref())
+                .list_active_guards(params.repo_hash.as_deref(), None)
                 .await
             {
                 Ok(g) => g,

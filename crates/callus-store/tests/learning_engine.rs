@@ -3,13 +3,14 @@
 use std::collections::HashSet;
 
 use callus_core::{
-    CliKind, ContextInfo, FixStatus, OsKind, Scope, Scrubber, ScrubberConfig, SearchQuery,
-    ShellKind, ToolEvent, ToolPhase,
+    CliKind, ContextInfo, FixStatus, GraphNode, NodeKind, OsKind, Scope, Scrubber, ScrubberConfig,
+    SearchQuery, ShellKind, ToolEvent, ToolPhase,
 };
 use callus_store::{
-    EngineConfig, IngestOutcome, KnowledgeStore, LearningEngine, SqliteStore, recency_decay,
-    wilson_lower_bound,
+    EngineConfig, IngestOutcome, KnowledgeStore, LearningEngine, SqliteStore, context_multiplier,
+    recency_decay, wilson_lower_bound,
 };
+use serde_json::json;
 
 #[allow(clippy::too_many_arguments)]
 fn shell_event(
@@ -669,4 +670,52 @@ fn wilson_and_recency_math_match_spec_invariants() {
     let d45 = recency_decay("2026-10-01T00:00:00Z", "2026-11-15T00:00:00Z", 45.0);
     assert!((d0 - 1.0).abs() < 1e-6);
     assert!((d45 - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn context_multiplier_matches_environment_by_props_including_legacy_pack_ids() {
+    let pwsh_caller = ContextInfo {
+        os: OsKind::Windows,
+        shell: ShellKind::Pwsh,
+        cli: CliKind::Codex,
+        model: None,
+        repo_hash: None,
+    };
+    let bash_caller = ContextInfo {
+        shell: ShellKind::Bash,
+        ..pwsh_caller.clone()
+    };
+    let linux_caller = ContextInfo {
+        os: OsKind::Linux,
+        shell: ShellKind::Bash,
+        ..pwsh_caller.clone()
+    };
+    let env = |id: &str| GraphNode {
+        id: id.to_owned(),
+        kind: NodeKind::Environment,
+        label: "windows/pwsh".to_owned(),
+        props_json: json!({ "os": "windows", "shell": "pwsh" }),
+    };
+
+    for nodes in [vec![env("env:windows:pwsh")], vec![env("env:windows/pwsh")]] {
+        let exact = context_multiplier(Some(&pwsh_caller), &nodes, true);
+        assert!(
+            (exact - 1.4).abs() < 1e-9,
+            "{} exact match: {exact}",
+            nodes[0].id
+        );
+        // Same OS, other shell: neither boosted nor penalized as cross-OS.
+        let same_os = context_multiplier(Some(&bash_caller), &nodes, true);
+        assert!(
+            (same_os - 1.0).abs() < 1e-9,
+            "{} same OS: {same_os}",
+            nodes[0].id
+        );
+        let cross_os = context_multiplier(Some(&linux_caller), &nodes, true);
+        assert!(
+            (cross_os - 0.3).abs() < 1e-9,
+            "{} cross OS: {cross_os}",
+            nodes[0].id
+        );
+    }
 }

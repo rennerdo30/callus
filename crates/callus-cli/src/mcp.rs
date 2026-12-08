@@ -467,7 +467,10 @@ impl CallusMcpServer {
         now: &str,
     ) -> Result<(), callus_store::StoreError> {
         let mut nodes = Vec::new();
-        if let (Some(o), Some(s)) = (os, shell) {
+        // Environment props scope guards and ranking, so only canonical values are stored;
+        // an unrecognized OS or shell records no environment rather than one nobody matches.
+        if let (Some(o), Some(s)) = (os.and_then(parse_os), shell.and_then(parse_shell)) {
+            let (o, s) = (o.as_str(), s.as_str());
             nodes.push(GraphNode {
                 id: format!("env:{o}:{s}"),
                 kind: NodeKind::Environment,
@@ -511,6 +514,20 @@ impl CallusMcpServer {
     }
 }
 
+/// Parses an agent-supplied OS name case-insensitively (`Windows` -> `windows`).
+fn parse_os(raw: &str) -> Option<OsKind> {
+    raw.trim().to_ascii_lowercase().parse().ok()
+}
+
+/// Parses an agent-supplied shell name case-insensitively (`PowerShell` -> `pwsh`).
+/// `unknown` is not a concrete shell and yields `None`.
+fn parse_shell(raw: &str) -> Option<ShellKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "powershell" => Some(ShellKind::Pwsh),
+        other => other.parse().ok().filter(|s| *s != ShellKind::Unknown),
+    }
+}
+
 fn build_context(
     os: Option<&str>,
     shell: Option<&str>,
@@ -523,7 +540,7 @@ fn build_context(
     }
     Some(ContextInfo {
         os: os
-            .and_then(|s| s.parse().ok())
+            .and_then(parse_os)
             .unwrap_or(if cfg!(target_os = "windows") {
                 OsKind::Windows
             } else if cfg!(target_os = "macos") {
@@ -531,9 +548,7 @@ fn build_context(
             } else {
                 OsKind::Linux
             }),
-        shell: shell
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(ShellKind::Unknown),
+        shell: shell.and_then(parse_shell).unwrap_or(ShellKind::Unknown),
         cli: cli
             .and_then(|s| s.parse().ok())
             .unwrap_or(CliKind::ClaudeCode),

@@ -79,6 +79,21 @@ string_enum!(EdgeType {
     CompiledTo = "COMPILED_TO"
 });
 
+/// Normalized tool name of every shell-command tool.
+pub const SHELL_TOOL: &str = "shell";
+
+/// Lowercase raw tool names that adapters normalize to [`SHELL_TOOL`].
+pub const SHELL_TOOL_ALIASES: &[&str] = &[
+    SHELL_TOOL,
+    "bash",
+    "sh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "run_command",
+    "exec",
+];
+
 /// One hook invocation, normalized across CLIs. Scrub before storing or syncing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolEvent {

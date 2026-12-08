@@ -6,7 +6,7 @@ use callus_core::{
     compute_signature_hash, normalize_error_template,
 };
 use callus_store::{
-    EngineConfig, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
+    EngineConfig, GuardContext, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
     encode_pgvector,
 };
 use serde_json::json;
@@ -138,7 +138,7 @@ async fn pg_store_full_hybrid_search_graph_sync_and_learning_e2e() {
         .unwrap();
     assert_eq!(
         store
-            .list_active_guards(Some("repo-pg-a"))
+            .list_active_guards(Some("repo-pg-a"), None)
             .await
             .unwrap()
             .len(),
@@ -146,12 +146,56 @@ async fn pg_store_full_hybrid_search_graph_sync_and_learning_e2e() {
     );
     assert_eq!(
         store
-            .list_active_guards(Some("repo-pg-other"))
+            .list_active_guards(Some("repo-pg-other"), None)
             .await
             .unwrap()
             .len(),
         0
     );
+
+    // Guards fire only in the environment their pattern was recorded in (legacy
+    // `env:{os}/{shell}` pack ids match by node props).
+    store
+        .upsert_node(&GraphNode {
+            id: "env:windows/pwsh".to_owned(),
+            kind: NodeKind::Environment,
+            label: "windows/pwsh".to_owned(),
+            props_json: json!({ "os": "windows", "shell": "pwsh" }),
+        })
+        .await
+        .unwrap();
+    store
+        .record_edge_feedback(
+            "err:pg-p1",
+            EdgeType::OccursIn,
+            "env:windows/pwsh",
+            0,
+            0,
+            0,
+            "2026-11-27T12:00:00Z",
+        )
+        .await
+        .unwrap();
+    let ctx = |shell, tool: &str| GuardContext {
+        os: OsKind::Windows,
+        shell,
+        tool_name: tool.to_owned(),
+    };
+    for (guard_ctx, expected) in [
+        (ctx(ShellKind::Pwsh, "shell"), 1),
+        (ctx(ShellKind::Bash, "shell"), 0),
+        (ctx(ShellKind::Pwsh, "write"), 0),
+    ] {
+        assert_eq!(
+            store
+                .list_active_guards(Some("repo-pg-a"), Some(&guard_ctx))
+                .await
+                .unwrap()
+                .len(),
+            expected,
+            "{guard_ctx:?}"
+        );
+    }
 
     // LearningEngine runs identically on PgStore!
     let engine = LearningEngine::new(store, EngineConfig::default());

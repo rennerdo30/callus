@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use callus_core::{
     CallusError, EdgeType, EmbeddingStatus, ErrorPattern, Fix, FixSource, FixStatus, FixType,
-    GraphNode, NodeKind, Scope, Scrubber, ScrubberConfig, compute_signature_hash,
+    GraphNode, NodeKind, OsKind, Scope, Scrubber, ScrubberConfig, ShellKind,
+    compute_signature_hash,
 };
 use callus_store::{KnowledgeStore, SqliteStore};
 use clap::Subcommand;
@@ -247,6 +248,12 @@ fn import_pack(
         });
     }
 
+    // Environment props scope the pack's guards, so they must be canonical values.
+    let env = match (pack.os.as_deref(), pack.shell.as_deref()) {
+        (Some(os), Some(shell)) => Some((os.parse::<OsKind>()?, shell.parse::<ShellKind>()?)),
+        _ => None,
+    };
+
     let db_path = resolve_db_path(db);
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -265,9 +272,10 @@ fn import_pack(
     let mut guards = 0_usize;
 
     rt.block_on(async {
-        let env_node_id = match (pack.os.as_deref(), pack.shell.as_deref()) {
-            (Some(os), Some(shell)) => {
-                let id = format!("env:{os}/{shell}");
+        let env_node_id = match env.map(|(os, shell)| (os.as_str(), shell.as_str())) {
+            Some((os, shell)) => {
+                // Same id format as engine-recorded environments (`env:{os}:{shell}`).
+                let id = format!("env:{os}:{shell}");
                 store
                     .upsert_node(&GraphNode {
                         id: id.clone(),
@@ -278,7 +286,7 @@ fn import_pack(
                     .await?;
                 Some(id)
             }
-            _ => None,
+            None => None,
         };
 
         for rule in &pack.rules {

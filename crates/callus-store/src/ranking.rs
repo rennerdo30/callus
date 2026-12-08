@@ -94,21 +94,25 @@ pub fn context_multiplier(
     };
     let mut mult = 1.0;
 
-    let caller_env_id = format!("env:{}:{}", ctx.os.as_str(), ctx.shell.as_str());
-    let caller_os_prefix = format!("env:{}:", ctx.os.as_str());
-    let env_nodes: Vec<&GraphNode> = pattern_nodes
+    let caller_os = Some(ctx.os.as_str());
+    let caller_shell = Some(ctx.shell.as_str());
+    // Match on node props, not ids: pack imports up to v0.2.2 wrote `env:{os}/{shell}`.
+    let env_nodes: Vec<(Option<&str>, Option<&str>)> = pattern_nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Environment)
+        .map(|n| {
+            let prop = |key: &str| n.props_json.get(key).and_then(serde_json::Value::as_str);
+            (prop("os"), prop("shell"))
+        })
         .collect();
 
     if !env_nodes.is_empty() {
-        if env_nodes.iter().any(|n| n.id == caller_env_id) {
-            mult *= 1.4;
-        } else if is_shell_tool
-            && !env_nodes
-                .iter()
-                .any(|n| n.id.starts_with(&caller_os_prefix))
+        if env_nodes
+            .iter()
+            .any(|&(os, shell)| os == caller_os && shell == caller_shell)
         {
+            mult *= 1.4;
+        } else if is_shell_tool && !env_nodes.iter().any(|&(os, _)| os == caller_os) {
             // Penalize cross-OS shell fixes (e.g. do not inject a zsh fix on pwsh).
             mult *= 0.3;
         }

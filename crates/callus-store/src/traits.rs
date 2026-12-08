@@ -5,7 +5,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callus_core::{EdgeType, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, Scope};
+use callus_core::{
+    EdgeType, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, OsKind, Scope,
+    ShellKind, ToolEvent,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
@@ -52,6 +55,30 @@ pub struct Neighbor {
 pub struct FixCandidate {
     pub fix: Fix,
     pub edge: GraphEdge,
+}
+
+/// Caller tool call used to scope `pre_tool_guard` fixes.
+///
+/// A guard fires when one of its error patterns has the same normalized `tool_name` and
+/// was recorded in the caller's OS/shell (`OCCURS_IN` environment node), or carries no
+/// environment at all.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GuardContext {
+    pub os: OsKind,
+    pub shell: ShellKind,
+    /// Normalized tool name (e.g. `shell`, `edit`), as stored on error patterns.
+    pub tool_name: String,
+}
+
+impl GuardContext {
+    /// Guard context of one normalized hook event.
+    pub fn for_event(event: &ToolEvent) -> Self {
+        Self {
+            os: event.os,
+            shell: event.shell,
+            tool_name: event.tool_name.clone(),
+        }
+    }
 }
 
 /// Pending local mutation waiting to sync to a central server (v0.2).
@@ -135,7 +162,14 @@ pub trait KnowledgeStore: Send + Sync {
     ) -> Result<(), StoreError>;
 
     /// Lists active `pre_tool_guard` fixes eligible for `repo_hash` (strict repo isolation).
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError>;
+    ///
+    /// With `ctx`, only guards whose patterns match the caller's tool and OS/shell are
+    /// listed (see [`GuardContext`]); `None` lists every active guard (UI counts, exports).
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        ctx: Option<&GuardContext>,
+    ) -> Result<Vec<Fix>, StoreError>;
 
     // --- Knowledge Graph ---
 
@@ -324,8 +358,12 @@ impl<S: KnowledgeStore + ?Sized> KnowledgeStore for Arc<S> {
     ) -> Result<(), StoreError> {
         (**self).update_fix_status(id, status, updated_at).await
     }
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError> {
-        (**self).list_active_guards(repo_hash).await
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        ctx: Option<&GuardContext>,
+    ) -> Result<Vec<Fix>, StoreError> {
+        (**self).list_active_guards(repo_hash, ctx).await
     }
     async fn upsert_node(&self, node: &GraphNode) -> Result<(), StoreError> {
         (**self).upsert_node(node).await

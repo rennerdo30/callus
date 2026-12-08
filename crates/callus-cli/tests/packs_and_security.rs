@@ -119,6 +119,147 @@ fn community_packs_import_activate_guards_and_export_cleanly() {
     assert!(exported_json["rules"].as_array().unwrap().len() >= 5);
 }
 
+/// Runs one `PreToolUse` hook and returns its block decision (`deny` / `block`), if any.
+fn pre_decision(db: &std::path::Path, cli: &str, payload: &Value) -> Option<String> {
+    let bin = assert_cmd::cargo::cargo_bin("callus");
+    let mut child = Command::new(bin)
+        .args(["hook", "--cli", cli, "--event", "pre", "--db"])
+        .arg(db)
+        // Shell must come from the payload / tool name, not the test runner's environment.
+        .env_remove("SHELL")
+        .env("PSModulePath", "C:\\fake\\Modules")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        payload.to_string().as_bytes(),
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    resp["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .or_else(|| resp["decision"].as_str())
+        .map(str::to_owned)
+}
+
+fn claude_pre_decision(db: &std::path::Path, payload: &Value) -> Option<String> {
+    pre_decision(db, "claude", payload)
+}
+
+#[test]
+fn pwsh_pack_guards_only_block_powershell_commands() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("env-guards.db");
+    Command::new(assert_cmd::cargo::cargo_bin("callus"))
+        .args(["pack", "import"])
+        .arg(workspace_root().join("packs/windows-pwsh.json"))
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+
+    // Pack environment nodes share the engine's `env:{os}:{shell}` id format.
+    let store = SqliteStore::open(&db, callus_core::DEFAULT_EMBEDDING_DIMS).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let env_nodes = rt
+        .block_on(store.list_nodes_by_ids(&["env:windows:pwsh".to_owned()]))
+        .unwrap();
+    assert_eq!(env_nodes.len(), 1, "pack env node must be env:windows:pwsh");
+    drop(store);
+
+    let export_cmd = "export RUST_LOG=debug && cargo test";
+    let heredoc_cmd = "python - << 'EOF'\nprint(1)\nEOF";
+
+    // Claude Code's `Bash` tool on Windows runs Git Bash: POSIX syntax is valid there.
+    for cmd in [export_cmd, heredoc_cmd] {
+        let bash = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "env-guard-test",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "os": "windows"
+        });
+        assert_eq!(
+            claude_pre_decision(&db, &bash),
+            None,
+            "Git Bash blocked: {cmd}"
+        );
+    }
+
+    // Same commands on bash/zsh elsewhere are never blocked by a Windows pwsh pack.
+    let linux = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "Bash",
+        "tool_input": { "command": export_cmd },
+        "os": "linux",
+        "shell": "bash"
+    });
+    assert_eq!(claude_pre_decision(&db, &linux), None);
+
+    // Claude Code's `PowerShell` tool still gets the guard.
+    let pwsh = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "PowerShell",
+        "tool_input": { "command": export_cmd },
+        "os": "windows"
+    });
+    assert_eq!(claude_pre_decision(&db, &pwsh).as_deref(), Some("deny"));
+
+    // Codex reports PowerShell commands as `Bash` too, so on Windows it stays guarded.
+    let codex = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "Bash",
+        "tool_input": { "command": export_cmd },
+        "os": "windows"
+    });
+    assert_eq!(pre_decision(&db, "codex", &codex).as_deref(), Some("block"));
+
+    // Shell guards never fire on other tools, e.g. a file write whose content has a heredoc.
+    let write = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "notes.md", "content": heredoc_cmd },
+        "os": "windows"
+    });
+    assert_eq!(claude_pre_decision(&db, &write), None);
+}
+
+#[test]
+fn pack_import_rejects_non_canonical_environment() {
+    let dir = tempdir().unwrap();
+    let pack = dir.path().join("bad-env.json");
+    let rules = json!({
+        "schema_version": 1,
+        "name": "bad-env",
+        "version": "0.1.0",
+        "description": "Shell spelled the way no caller reports it",
+        "os": "Windows",
+        "shell": "PowerShell",
+        "rules": []
+    });
+    std::fs::write(&pack, rules.to_string()).unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin("callus"))
+        .args(["pack", "import"])
+        .arg(&pack)
+        .arg("--db")
+        .arg(dir.path().join("bad-env.db"))
+        .assert()
+        .failure();
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn hook_hint_sanitizer_neutralizes_prompt_injection_and_bidi_spoofing() {

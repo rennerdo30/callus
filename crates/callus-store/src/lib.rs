@@ -18,5 +18,6 @@ pub use ranking::{
 };
 pub use sqlite::{DEFAULT_EMBEDDING_DIMS, SqliteStore};
 pub use traits::{
-    Bm25Hit, EdgeDirection, FixCandidate, KnowledgeStore, Neighbor, OutboxEntry, VectorHit,
+    Bm25Hit, EdgeDirection, FixCandidate, GuardContext, KnowledgeStore, Neighbor, OutboxEntry,
+    VectorHit,
 };
