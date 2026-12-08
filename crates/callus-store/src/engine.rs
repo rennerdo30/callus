@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    KnowledgeStore, StoreError,
+    GuardEnv, KnowledgeStore, StoreError,
     ranking::{
         DEFAULT_HALF_LIFE_DAYS, DEFAULT_MIN_INJECT_CONFIDENCE, context_multiplier,
         effective_confidence, hybrid_relevance, parse_iso_epoch_secs, recency_decay,
@@ -118,9 +118,13 @@ impl<S: KnowledgeStore> LearningEngine<S> {
         let Some(input) = event.command_or_input.as_deref() else {
             return Ok(IngestOutcome::Allowed);
         };
+        let env = GuardEnv {
+            os: event.os,
+            shell: event.shell,
+        };
         let guards = self
             .store
-            .list_active_guards(event.repo_hash.as_deref())
+            .list_active_guards(event.repo_hash.as_deref(), Some(env))
             .await?;
         for guard in guards {
             let Some(regex_src) = guard.guard_regex.as_deref() else {

@@ -107,7 +107,7 @@ pub(crate) fn normalize_hook_payload(
         );
     let session_id = short_hash(&raw_session);
     let os = detect_os(payload);
-    let shell = detect_shell(payload, os);
+    let shell = detect_shell(payload, os, &tool_name);
     let cwd_path = cwd
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
@@ -466,12 +466,23 @@ fn detect_os(v: &Value) -> OsKind {
     }
 }
 
-fn detect_shell(v: &Value, os: OsKind) -> ShellKind {
+/// Resolves the shell a tool call runs in: explicit payload field, then the CLI's tool name
+/// (Claude Code's `PowerShell` vs `Bash` tools), then the environment.
+fn detect_shell(v: &Value, os: OsKind, tool_name: &str) -> ShellKind {
     if let Some(raw) = str_field(v, &["shell"])
         && let Ok(parsed) = raw.parse()
     {
         return parsed;
     }
+    let tool = tool_name.to_ascii_lowercase();
+    match tool.as_str() {
+        "powershell" | "pwsh" => return ShellKind::Pwsh,
+        "cmd" => return ShellKind::Cmd,
+        _ => {}
+    }
+    // A POSIX shell tool (e.g. Git Bash on Windows) is never PowerShell or cmd, but on
+    // macOS/Linux it runs the user's login shell, so `$SHELL` still picks zsh or fish.
+    let posix_tool = matches!(tool.as_str(), "bash" | "sh");
     if let Ok(shell_env) = std::env::var("SHELL") {
         let lower = shell_env.to_ascii_lowercase();
         if lower.contains("zsh") {
@@ -484,7 +495,7 @@ fn detect_shell(v: &Value, os: OsKind) -> ShellKind {
             return ShellKind::Bash;
         }
     }
-    if os == OsKind::Windows {
+    if os == OsKind::Windows && !posix_tool {
         if std::env::var_os("PSModulePath").is_some() {
             ShellKind::Pwsh
         } else {

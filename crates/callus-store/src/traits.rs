@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callus_core::{EdgeType, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, Scope};
+use callus_core::{
+    EdgeType, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, OsKind, Scope, ShellKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
@@ -52,6 +54,16 @@ pub struct Neighbor {
 pub struct FixCandidate {
     pub fix: Fix,
     pub edge: GraphEdge,
+}
+
+/// Caller OS and shell used to scope `pre_tool_guard` fixes.
+///
+/// A guard fires only where its error patterns were recorded (`OCCURS_IN` environment
+/// nodes); guards whose patterns carry no environment apply everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GuardEnv {
+    pub os: OsKind,
+    pub shell: ShellKind,
 }
 
 /// Pending local mutation waiting to sync to a central server (v0.2).
@@ -135,7 +147,14 @@ pub trait KnowledgeStore: Send + Sync {
     ) -> Result<(), StoreError>;
 
     /// Lists active `pre_tool_guard` fixes eligible for `repo_hash` (strict repo isolation).
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError>;
+    ///
+    /// With `env`, only guards recorded for that OS/shell (or for no environment) are listed;
+    /// `None` lists every active guard (UI counts, exports).
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        env: Option<GuardEnv>,
+    ) -> Result<Vec<Fix>, StoreError>;
 
     // --- Knowledge Graph ---
 
@@ -324,8 +343,12 @@ impl<S: KnowledgeStore + ?Sized> KnowledgeStore for Arc<S> {
     ) -> Result<(), StoreError> {
         (**self).update_fix_status(id, status, updated_at).await
     }
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError> {
-        (**self).list_active_guards(repo_hash).await
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        env: Option<GuardEnv>,
+    ) -> Result<Vec<Fix>, StoreError> {
+        (**self).list_active_guards(repo_hash, env).await
     }
     async fn upsert_node(&self, node: &GraphNode) -> Result<(), StoreError> {
         (**self).upsert_node(node).await

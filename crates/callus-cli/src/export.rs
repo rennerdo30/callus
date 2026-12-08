@@ -149,7 +149,7 @@ pub(crate) fn run(args: Args) -> Result<(), CallusError> {
         ),
         ExportFormat::Hooks => {
             let guards = rt
-                .block_on(store.list_active_guards(detected_repo.as_deref()))
+                .block_on(store.list_active_guards(detected_repo.as_deref(), None))
                 .map_err(|e| store_io_err(&e))?;
             render_hooks_json(&guards)?
         }

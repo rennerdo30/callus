@@ -6,7 +6,7 @@ use callus_core::{
     compute_signature_hash, normalize_error_template,
 };
 use callus_store::{
-    EngineConfig, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
+    EngineConfig, GuardEnv, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
     encode_pgvector,
 };
 use serde_json::json;
@@ -138,7 +138,7 @@ async fn pg_store_full_hybrid_search_graph_sync_and_learning_e2e() {
         .unwrap();
     assert_eq!(
         store
-            .list_active_guards(Some("repo-pg-a"))
+            .list_active_guards(Some("repo-pg-a"), None)
             .await
             .unwrap()
             .len(),
@@ -146,7 +146,55 @@ async fn pg_store_full_hybrid_search_graph_sync_and_learning_e2e() {
     );
     assert_eq!(
         store
-            .list_active_guards(Some("repo-pg-other"))
+            .list_active_guards(Some("repo-pg-other"), None)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Guards fire only in the environment their pattern was recorded in (legacy
+    // `env:{os}/{shell}` pack ids match by node props).
+    store
+        .upsert_node(&GraphNode {
+            id: "env:windows/pwsh".to_owned(),
+            kind: NodeKind::Environment,
+            label: "windows/pwsh".to_owned(),
+            props_json: json!({ "os": "windows", "shell": "pwsh" }),
+        })
+        .await
+        .unwrap();
+    store
+        .record_edge_feedback(
+            "err:pg-p1",
+            EdgeType::OccursIn,
+            "env:windows/pwsh",
+            0,
+            0,
+            0,
+            "2026-11-27T12:00:00Z",
+        )
+        .await
+        .unwrap();
+    let pwsh = GuardEnv {
+        os: OsKind::Windows,
+        shell: ShellKind::Pwsh,
+    };
+    let git_bash = GuardEnv {
+        os: OsKind::Windows,
+        shell: ShellKind::Bash,
+    };
+    assert_eq!(
+        store
+            .list_active_guards(Some("repo-pg-a"), Some(pwsh))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_active_guards(Some("repo-pg-a"), Some(git_bash))
             .await
             .unwrap()
             .len(),

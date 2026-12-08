@@ -267,7 +267,8 @@ fn import_pack(
     rt.block_on(async {
         let env_node_id = match (pack.os.as_deref(), pack.shell.as_deref()) {
             (Some(os), Some(shell)) => {
-                let id = format!("env:{os}/{shell}");
+                // Same id format as engine-recorded environments (`env:{os}:{shell}`).
+                let id = format!("env:{os}:{shell}");
                 store
                     .upsert_node(&GraphNode {
                         id: id.clone(),

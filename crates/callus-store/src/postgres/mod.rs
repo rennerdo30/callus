@@ -22,8 +22,8 @@ use sqlx::{
 use migrations::apply_migrations;
 
 use crate::{
-    Bm25Hit, EdgeDirection, FixCandidate, KnowledgeStore, Neighbor, OutboxEntry, StoreError,
-    VectorHit,
+    Bm25Hit, EdgeDirection, FixCandidate, GuardEnv, KnowledgeStore, Neighbor, OutboxEntry,
+    StoreError, VectorHit,
 };
 
 /// Central PostgreSQL store backed by `sqlx` + `pgvector` + `tsvector`/`pg_trgm`.
@@ -523,7 +523,11 @@ impl KnowledgeStore for PgStore {
         Ok(())
     }
 
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError> {
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        env: Option<GuardEnv>,
+    ) -> Result<Vec<Fix>, StoreError> {
         let rows = sqlx::query(
             "SELECT DISTINCT f.id, f.summary, f.fix_type, f.pattern_before, f.pattern_after, \
                              f.guard_regex, f.status, f.scope, f.source, f.created_at, f.updated_at \
@@ -545,9 +549,32 @@ impl KnowledgeStore for PgStore {
                        ) \
                    ) \
                ) \
+               AND ( \
+                   $2::text IS NULL \
+                   OR NOT EXISTS ( \
+                       SELECT 1 \
+                       FROM graph_edges r \
+                       JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                       JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                       WHERE r.edge_type = 'RESOLVED_BY' \
+                         AND r.dst_id = ('fix:' || f.id) \
+                   ) \
+                   OR EXISTS ( \
+                       SELECT 1 \
+                       FROM graph_edges r \
+                       JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                       JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                       WHERE r.edge_type = 'RESOLVED_BY' \
+                         AND r.dst_id = ('fix:' || f.id) \
+                         AND n.props_json->>'os' = $2 \
+                         AND n.props_json->>'shell' = $3::text \
+                   ) \
+               ) \
              ORDER BY f.updated_at DESC",
         )
         .bind(repo_hash)
+        .bind(env.map(|e| e.os.as_str()))
+        .bind(env.map(|e| e.shell.as_str()))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_fix).collect()

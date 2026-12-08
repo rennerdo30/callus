@@ -24,8 +24,8 @@ use migrations::apply_migrations;
 use vec_ext::{encode_f32_le, register_sqlite_vec};
 
 use crate::{
-    Bm25Hit, EdgeDirection, FixCandidate, KnowledgeStore, Neighbor, OutboxEntry, StoreError,
-    VectorHit,
+    Bm25Hit, EdgeDirection, FixCandidate, GuardEnv, KnowledgeStore, Neighbor, OutboxEntry,
+    StoreError, VectorHit,
 };
 
 /// Local embedded SQLite store using WAL, FTS5, `sqlite-vec`, and graph tables.
@@ -614,8 +614,14 @@ impl KnowledgeStore for SqliteStore {
         .await
     }
 
-    async fn list_active_guards(&self, repo_hash: Option<&str>) -> Result<Vec<Fix>, StoreError> {
+    async fn list_active_guards(
+        &self,
+        repo_hash: Option<&str>,
+        env: Option<GuardEnv>,
+    ) -> Result<Vec<Fix>, StoreError> {
         let repo = repo_hash.map(str::to_owned);
+        let env_os = env.map(|e| e.os.as_str());
+        let env_shell = env.map(|e| e.shell.as_str());
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT f.id, f.summary, f.fix_type, f.pattern_before, f.pattern_after, \
@@ -638,9 +644,32 @@ impl KnowledgeStore for SqliteStore {
                            ) \
                        ) \
                    ) \
+                   AND ( \
+                       ?2 IS NULL \
+                       OR NOT EXISTS ( \
+                           SELECT 1 \
+                           FROM graph_edges r \
+                           JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                           JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                           WHERE r.edge_type = 'RESOLVED_BY' \
+                             AND r.dst_id = ('fix:' || f.id) \
+                       ) \
+                       OR EXISTS ( \
+                           SELECT 1 \
+                           FROM graph_edges r \
+                           JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                           JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                           WHERE r.edge_type = 'RESOLVED_BY' \
+                             AND r.dst_id = ('fix:' || f.id) \
+                             AND json_extract(n.props_json, '$.os') = ?2 \
+                             AND json_extract(n.props_json, '$.shell') = ?3 \
+                       ) \
+                   ) \
                  ORDER BY CASE f.status WHEN 'verified' THEN 0 ELSE 1 END, f.updated_at DESC",
             )?;
-            let rows = stmt.query_map(params![repo], |row| Ok(row_to_fix(row)))?;
+            let rows = stmt.query_map(params![repo, env_os, env_shell], |row| {
+                Ok(row_to_fix(row))
+            })?;
             rows.map(|r| r?).collect()
         })
         .await
