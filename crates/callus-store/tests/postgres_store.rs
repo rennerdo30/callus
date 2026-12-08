@@ -6,7 +6,7 @@ use callus_core::{
     compute_signature_hash, normalize_error_template,
 };
 use callus_store::{
-    EngineConfig, GuardEnv, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
+    EngineConfig, GuardContext, IngestOutcome, KnowledgeStore, LearningEngine, PgStore, StoreError,
     encode_pgvector,
 };
 use serde_json::json;
@@ -176,30 +176,26 @@ async fn pg_store_full_hybrid_search_graph_sync_and_learning_e2e() {
         )
         .await
         .unwrap();
-    let pwsh = GuardEnv {
+    let ctx = |shell, tool: &str| GuardContext {
         os: OsKind::Windows,
-        shell: ShellKind::Pwsh,
+        shell,
+        tool_name: tool.to_owned(),
     };
-    let git_bash = GuardEnv {
-        os: OsKind::Windows,
-        shell: ShellKind::Bash,
-    };
-    assert_eq!(
-        store
-            .list_active_guards(Some("repo-pg-a"), Some(pwsh))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        store
-            .list_active_guards(Some("repo-pg-a"), Some(git_bash))
-            .await
-            .unwrap()
-            .len(),
-        0
-    );
+    for (guard_ctx, expected) in [
+        (ctx(ShellKind::Pwsh, "shell"), 1),
+        (ctx(ShellKind::Bash, "shell"), 0),
+        (ctx(ShellKind::Pwsh, "write"), 0),
+    ] {
+        assert_eq!(
+            store
+                .list_active_guards(Some("repo-pg-a"), Some(&guard_ctx))
+                .await
+                .unwrap()
+                .len(),
+            expected,
+            "{guard_ctx:?}"
+        );
+    }
 
     // LearningEngine runs identically on PgStore!
     let engine = LearningEngine::new(store, EngineConfig::default());

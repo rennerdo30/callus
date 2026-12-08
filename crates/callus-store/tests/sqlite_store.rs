@@ -4,7 +4,7 @@ use callus_core::{
     CliKind, EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixSource, FixStatus, FixType,
     GraphEdge, GraphNode, NodeKind, OsKind, Scope, ShellKind, ToolPhase,
 };
-use callus_store::{EdgeDirection, GuardEnv, KnowledgeStore, SqliteStore, StoreError};
+use callus_store::{EdgeDirection, GuardContext, KnowledgeStore, SqliteStore, StoreError};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -607,21 +607,18 @@ async fn guards_only_fire_in_their_recorded_environment() {
     .await;
     seed_env_guard(&store, "p-any", "f-any", &[]).await;
 
-    let windows_bash = GuardEnv {
-        os: OsKind::Windows,
-        shell: ShellKind::Bash,
+    let ctx = |os, shell, tool: &str| GuardContext {
+        os,
+        shell,
+        tool_name: tool.to_owned(),
     };
-    let windows_pwsh = GuardEnv {
-        os: OsKind::Windows,
-        shell: ShellKind::Pwsh,
-    };
-    let linux_bash = GuardEnv {
-        os: OsKind::Linux,
-        shell: ShellKind::Bash,
-    };
+    let windows_bash = ctx(OsKind::Windows, ShellKind::Bash, "shell");
+    let windows_pwsh = ctx(OsKind::Windows, ShellKind::Pwsh, "shell");
+    let linux_bash = ctx(OsKind::Linux, ShellKind::Bash, "shell");
+    let windows_write = ctx(OsKind::Windows, ShellKind::Pwsh, "write");
 
     let bash = store
-        .list_active_guards(None, Some(windows_bash))
+        .list_active_guards(None, Some(&windows_bash))
         .await
         .unwrap();
     assert_eq!(
@@ -631,18 +628,48 @@ async fn guards_only_fire_in_their_recorded_environment() {
     );
 
     let pwsh = store
-        .list_active_guards(None, Some(windows_pwsh))
+        .list_active_guards(None, Some(&windows_pwsh))
         .await
         .unwrap();
     assert_eq!(guard_ids(&pwsh), ["f-any", "f-legacy", "f-multi", "f-pwsh"]);
 
     let linux = store
-        .list_active_guards(None, Some(linux_bash))
+        .list_active_guards(None, Some(&linux_bash))
         .await
         .unwrap();
     assert_eq!(guard_ids(&linux), ["f-any", "f-multi"]);
 
-    // Without a caller environment (UI counts, exports) every active guard is listed.
+    // Shell guards never fire on other tools (file writes, subagent prompts, ...).
+    let write = store
+        .list_active_guards(None, Some(&windows_write))
+        .await
+        .unwrap();
+    assert!(write.is_empty(), "shell guard fired on a write: {write:?}");
+
+    // Without a caller context (UI counts, exports) every active guard is listed.
     let all = store.list_active_guards(None, None).await.unwrap();
     assert_eq!(all.len(), 4);
+}
+
+#[tokio::test]
+async fn guard_scope_is_evaluated_per_pattern() {
+    let store = SqliteStore::open_in_memory(4).unwrap();
+    // One fix resolving a pwsh-only pattern and an environment-less pattern: the
+    // environment-less pattern makes it apply everywhere.
+    seed_env_guard(
+        &store,
+        "p-scoped",
+        "f-mixed",
+        &[("env:windows:pwsh", "windows", "pwsh")],
+    )
+    .await;
+    seed_env_guard(&store, "p-open", "f-mixed", &[]).await;
+
+    let linux = GuardContext {
+        os: OsKind::Linux,
+        shell: ShellKind::Zsh,
+        tool_name: "shell".to_owned(),
+    };
+    let guards = store.list_active_guards(None, Some(&linux)).await.unwrap();
+    assert_eq!(guard_ids(&guards), ["f-mixed"]);
 }

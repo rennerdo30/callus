@@ -22,7 +22,7 @@ use sqlx::{
 use migrations::apply_migrations;
 
 use crate::{
-    Bm25Hit, EdgeDirection, FixCandidate, GuardEnv, KnowledgeStore, Neighbor, OutboxEntry,
+    Bm25Hit, EdgeDirection, FixCandidate, GuardContext, KnowledgeStore, Neighbor, OutboxEntry,
     StoreError, VectorHit,
 };
 
@@ -526,7 +526,7 @@ impl KnowledgeStore for PgStore {
     async fn list_active_guards(
         &self,
         repo_hash: Option<&str>,
-        env: Option<GuardEnv>,
+        ctx: Option<&GuardContext>,
     ) -> Result<Vec<Fix>, StoreError> {
         let rows = sqlx::query(
             "SELECT DISTINCT f.id, f.summary, f.fix_type, f.pattern_before, f.pattern_after, \
@@ -554,27 +554,41 @@ impl KnowledgeStore for PgStore {
                    OR NOT EXISTS ( \
                        SELECT 1 \
                        FROM graph_edges r \
-                       JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
-                       JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                       JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
                        WHERE r.edge_type = 'RESOLVED_BY' \
                          AND r.dst_id = ('fix:' || f.id) \
                    ) \
                    OR EXISTS ( \
                        SELECT 1 \
                        FROM graph_edges r \
-                       JOIN graph_edges o ON o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
-                       JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                       JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
                        WHERE r.edge_type = 'RESOLVED_BY' \
                          AND r.dst_id = ('fix:' || f.id) \
-                         AND n.props_json->>'os' = $2 \
-                         AND n.props_json->>'shell' = $3::text \
+                         AND p.tool_name = $4::text \
+                         AND ( \
+                             NOT EXISTS ( \
+                                 SELECT 1 \
+                                 FROM graph_edges o \
+                                 JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                                 WHERE o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                             ) \
+                             OR EXISTS ( \
+                                 SELECT 1 \
+                                 FROM graph_edges o \
+                                 JOIN graph_nodes n ON n.id = o.dst_id AND n.kind = 'environment' \
+                                 WHERE o.src_id = r.src_id AND o.edge_type = 'OCCURS_IN' \
+                                   AND n.props_json->>'os' = $2 \
+                                   AND n.props_json->>'shell' = $3::text \
+                             ) \
+                         ) \
                    ) \
                ) \
              ORDER BY f.updated_at DESC",
         )
         .bind(repo_hash)
-        .bind(env.map(|e| e.os.as_str()))
-        .bind(env.map(|e| e.shell.as_str()))
+        .bind(ctx.map(|c| c.os.as_str()))
+        .bind(ctx.map(|c| c.shell.as_str()))
+        .bind(ctx.map(|c| c.tool_name.as_str()))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_fix).collect()

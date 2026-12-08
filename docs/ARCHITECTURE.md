@@ -166,7 +166,7 @@ Every pattern/fix carries an explicit scope:
 
 Instead of dumping every pitfall into startup markdown files:
 1. **Layer 1 — Live Failure Hints (`PostToolUseFailure`):** Injected *only* when a known error occurs. **0 startup tokens.**
-2. **Layer 2 — Deterministic `PreToolUse` Guards:** Mechanical, high-confidence shell/OS rules (e.g., PowerShell heredoc warning/block, bad `zsh` unquoted globbing, repo-specific forbidden flags) enforced before execution. A guard fires only in the OS/shell its patterns were recorded in (`OCCURS_IN` → `env:{os}:{shell}`); guards with no recorded environment apply everywhere. The shell comes from the payload, then the CLI tool name (Claude Code `Bash` vs `PowerShell`), then `$SHELL`.
+2. **Layer 2 — Deterministic `PreToolUse` Guards:** Mechanical, high-confidence shell/OS rules (e.g., PowerShell heredoc warning/block, bad `zsh` unquoted globbing, repo-specific forbidden flags) enforced before execution. A guard fires only when one of its patterns has the caller's normalized tool (shell guards never fire on file writes or subagent prompts) and was recorded in the caller's OS/shell (`OCCURS_IN` → `env:{os}:{shell}`); a pattern with no recorded environment applies everywhere. The shell comes from the payload, then Claude Code's tool name (`Bash` vs `PowerShell`; Codex calls every shell tool `Bash`, so it is not used there), then `$SHELL`.
 3. **Layer 3 — Budgeted `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` Diffs:** Ranked by `frequency × impact × confidence`, capped to a configurable line/token budget, including **stale-rule removal suggestions**.
 
 ---

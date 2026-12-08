@@ -9,7 +9,7 @@ use std::{
 };
 
 use callus_core::{DEFAULT_EMBEDDING_DIMS, Scrubber, ScrubberConfig};
-use callus_store::{EngineConfig, GuardEnv, KnowledgeStore, LearningEngine, SqliteStore};
+use callus_store::{EngineConfig, GuardContext, KnowledgeStore, LearningEngine, SqliteStore};
 use serde_json::Value;
 
 use crate::adapters::{
@@ -122,12 +122,9 @@ fn run_inner(args: Args) -> Result<Option<Value>, String> {
     // Fast path for PreToolUse: if no deterministic guards are active for this repo,
     // skip Scrubber regex initialization completely so hooks stay <5ms.
     if event.phase == callus_core::ToolPhase::Pre {
-        let env = GuardEnv {
-            os: event.os,
-            shell: event.shell,
-        };
+        let ctx = GuardContext::for_event(&event);
         let guards = rt
-            .block_on(store.list_active_guards(event.repo_hash.as_deref(), Some(env)))
+            .block_on(store.list_active_guards(event.repo_hash.as_deref(), Some(&ctx)))
             .map_err(|e| format!("guard query failed: {e}"))?;
         if guards.is_empty() {
             return Ok(None);

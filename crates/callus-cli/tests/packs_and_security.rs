@@ -119,11 +119,11 @@ fn community_packs_import_activate_guards_and_export_cleanly() {
     assert!(exported_json["rules"].as_array().unwrap().len() >= 5);
 }
 
-/// Runs one Claude `PreToolUse` hook and returns its permission decision, if any.
-fn claude_pre_decision(db: &std::path::Path, payload: &Value) -> Option<String> {
+/// Runs one `PreToolUse` hook and returns its block decision (`deny` / `block`), if any.
+fn pre_decision(db: &std::path::Path, cli: &str, payload: &Value) -> Option<String> {
     let bin = assert_cmd::cargo::cargo_bin("callus");
     let mut child = Command::new(bin)
-        .args(["hook", "--cli", "claude", "--event", "pre", "--db"])
+        .args(["hook", "--cli", cli, "--event", "pre", "--db"])
         .arg(db)
         // Shell must come from the payload / tool name, not the test runner's environment.
         .env_remove("SHELL")
@@ -145,7 +145,12 @@ fn claude_pre_decision(db: &std::path::Path, payload: &Value) -> Option<String> 
     let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
     resp["hookSpecificOutput"]["permissionDecision"]
         .as_str()
+        .or_else(|| resp["decision"].as_str())
         .map(str::to_owned)
+}
+
+fn claude_pre_decision(db: &std::path::Path, payload: &Value) -> Option<String> {
+    pre_decision(db, "claude", payload)
 }
 
 #[test]
@@ -210,6 +215,49 @@ fn pwsh_pack_guards_only_block_powershell_commands() {
         "os": "windows"
     });
     assert_eq!(claude_pre_decision(&db, &pwsh).as_deref(), Some("deny"));
+
+    // Codex reports PowerShell commands as `Bash` too, so on Windows it stays guarded.
+    let codex = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "Bash",
+        "tool_input": { "command": export_cmd },
+        "os": "windows"
+    });
+    assert_eq!(pre_decision(&db, "codex", &codex).as_deref(), Some("block"));
+
+    // Shell guards never fire on other tools, e.g. a file write whose content has a heredoc.
+    let write = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "env-guard-test",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "notes.md", "content": heredoc_cmd },
+        "os": "windows"
+    });
+    assert_eq!(claude_pre_decision(&db, &write), None);
+}
+
+#[test]
+fn pack_import_rejects_non_canonical_environment() {
+    let dir = tempdir().unwrap();
+    let pack = dir.path().join("bad-env.json");
+    let rules = json!({
+        "schema_version": 1,
+        "name": "bad-env",
+        "version": "0.1.0",
+        "description": "Shell spelled the way no caller reports it",
+        "os": "Windows",
+        "shell": "PowerShell",
+        "rules": []
+    });
+    std::fs::write(&pack, rules.to_string()).unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin("callus"))
+        .args(["pack", "import"])
+        .arg(&pack)
+        .arg("--db")
+        .arg(dir.path().join("bad-env.db"))
+        .assert()
+        .failure();
 }
 
 #[tokio::test]

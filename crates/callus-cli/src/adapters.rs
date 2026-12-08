@@ -107,7 +107,7 @@ pub(crate) fn normalize_hook_payload(
         );
     let session_id = short_hash(&raw_session);
     let os = detect_os(payload);
-    let shell = detect_shell(payload, os, &tool_name);
+    let shell = detect_shell(payload, os, cli, &tool_name);
     let cwd_path = cwd
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
@@ -442,7 +442,7 @@ fn extract_command(val: Option<&Value>) -> Option<String> {
     None
 }
 
-fn normalize_tool_name(raw: &str) -> String {
+pub(crate) fn normalize_tool_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         "bash" | "sh" | "pwsh" | "powershell" | "cmd" | "shell" | "run_command" | "exec" => {
             "shell".to_owned()
@@ -466,23 +466,23 @@ fn detect_os(v: &Value) -> OsKind {
     }
 }
 
-/// Resolves the shell a tool call runs in: explicit payload field, then the CLI's tool name
-/// (Claude Code's `PowerShell` vs `Bash` tools), then the environment.
-fn detect_shell(v: &Value, os: OsKind, tool_name: &str) -> ShellKind {
+/// Resolves the shell a tool call runs in: explicit payload field, then Claude Code's tool
+/// name (`PowerShell` vs `Bash`), then the environment.
+fn detect_shell(v: &Value, os: OsKind, cli: AdapterCli, tool_name: &str) -> ShellKind {
     if let Some(raw) = str_field(v, &["shell"])
         && let Ok(parsed) = raw.parse()
     {
         return parsed;
     }
-    let tool = tool_name.to_ascii_lowercase();
-    match tool.as_str() {
-        "powershell" | "pwsh" => return ShellKind::Pwsh,
-        "cmd" => return ShellKind::Cmd,
-        _ => {}
+    // Only Claude Code names its shell tools by shell. Codex reports every command,
+    // PowerShell included, as `Bash`, so its tool name says nothing about the shell.
+    let claude_tool = (cli == AdapterCli::Claude).then(|| tool_name.to_ascii_lowercase());
+    if claude_tool.as_deref() == Some("powershell") {
+        return ShellKind::Pwsh;
     }
-    // A POSIX shell tool (e.g. Git Bash on Windows) is never PowerShell or cmd, but on
+    // Claude's `Bash` tool (Git Bash on Windows) is never PowerShell or cmd, but on
     // macOS/Linux it runs the user's login shell, so `$SHELL` still picks zsh or fish.
-    let posix_tool = matches!(tool.as_str(), "bash" | "sh");
+    let posix_tool = claude_tool.as_deref() == Some("bash");
     if let Ok(shell_env) = std::env::var("SHELL") {
         let lower = shell_env.to_ascii_lowercase();
         if lower.contains("zsh") {

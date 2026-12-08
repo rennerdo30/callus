@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use callus_core::{
     CallusError, EdgeType, EmbeddingStatus, ErrorPattern, Fix, FixSource, FixStatus, FixType,
-    GraphNode, NodeKind, Scope, Scrubber, ScrubberConfig, compute_signature_hash,
+    GraphNode, NodeKind, OsKind, Scope, Scrubber, ScrubberConfig, ShellKind,
+    compute_signature_hash,
 };
 use callus_store::{KnowledgeStore, SqliteStore};
 use clap::Subcommand;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    adapters::now_iso_utc,
+    adapters::{normalize_tool_name, now_iso_utc},
     export::{ExportScope, collect_candidates},
     hook::{configured_dims, resolve_db_path},
 };
@@ -148,7 +149,9 @@ async fn import_single_rule(
         .pattern_after
         .as_deref()
         .map(|s| scrubber.scrub_text(s).scrubbed);
-    let sig = compute_signature_hash(&rule.tool_name, &template);
+    // Same normalization as hook events, so pack guards match the tool they target.
+    let tool_name = normalize_tool_name(&rule.tool_name);
+    let sig = compute_signature_hash(&tool_name, &template);
     let status = if force_verify {
         FixStatus::Verified
     } else {
@@ -161,7 +164,7 @@ async fn import_single_rule(
             signature_hash: sig,
             title: title.clone(),
             error_template: template,
-            tool_name: rule.tool_name.clone(),
+            tool_name,
             scope: Scope::PublicPack,
             repo_hash: None,
             occurrence_count: 0,
@@ -247,6 +250,12 @@ fn import_pack(
         });
     }
 
+    // Environment props scope the pack's guards, so they must be canonical values.
+    let env = match (pack.os.as_deref(), pack.shell.as_deref()) {
+        (Some(os), Some(shell)) => Some((os.parse::<OsKind>()?, shell.parse::<ShellKind>()?)),
+        _ => None,
+    };
+
     let db_path = resolve_db_path(db);
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -265,8 +274,8 @@ fn import_pack(
     let mut guards = 0_usize;
 
     rt.block_on(async {
-        let env_node_id = match (pack.os.as_deref(), pack.shell.as_deref()) {
-            (Some(os), Some(shell)) => {
+        let env_node_id = match env.map(|(os, shell)| (os.as_str(), shell.as_str())) {
+            Some((os, shell)) => {
                 // Same id format as engine-recorded environments (`env:{os}:{shell}`).
                 let id = format!("env:{os}:{shell}");
                 store
@@ -279,7 +288,7 @@ fn import_pack(
                     .await?;
                 Some(id)
             }
-            _ => None,
+            None => None,
         };
 
         for rule in &pack.rules {
