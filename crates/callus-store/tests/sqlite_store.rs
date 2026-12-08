@@ -498,14 +498,21 @@ async fn seed_env_guard(
     fix: &str,
     envs: &[(&str, &str, &str)],
 ) {
+    seed_tool_env_guard(store, "shell", pattern, fix, envs).await;
+}
+
+async fn seed_tool_env_guard(
+    store: &SqliteStore,
+    tool: &str,
+    pattern: &str,
+    fix: &str,
+    envs: &[(&str, &str, &str)],
+) {
     store
-        .upsert_pattern(&sample_pattern(
-            pattern,
-            &format!("sig-{pattern}"),
-            pattern,
-            pattern,
-            None,
-        ))
+        .upsert_pattern(&ErrorPattern {
+            tool_name: tool.to_owned(),
+            ..sample_pattern(pattern, &format!("sig-{pattern}"), pattern, pattern, None)
+        })
         .await
         .unwrap();
     store
@@ -672,4 +679,28 @@ async fn guard_scope_is_evaluated_per_pattern() {
     };
     let guards = store.list_active_guards(None, Some(&linux)).await.unwrap();
     assert_eq!(guard_ids(&guards), ["f-mixed"]);
+}
+
+#[tokio::test]
+async fn guards_reported_with_raw_shell_tool_names_still_fire() {
+    let store = SqliteStore::open_in_memory(4).unwrap();
+    // `callus_report` stores the agent's tool name as given, e.g. `Bash`.
+    seed_tool_env_guard(&store, "Bash", "p-raw", "f-raw", &[]).await;
+    seed_tool_env_guard(&store, "Write", "p-write", "f-write", &[]).await;
+
+    let ctx = |tool: &str| GuardContext {
+        os: OsKind::Linux,
+        shell: ShellKind::Bash,
+        tool_name: tool.to_owned(),
+    };
+    let shell = store
+        .list_active_guards(None, Some(&ctx("shell")))
+        .await
+        .unwrap();
+    assert_eq!(guard_ids(&shell), ["f-raw"]);
+    let write = store
+        .list_active_guards(None, Some(&ctx("write")))
+        .await
+        .unwrap();
+    assert_eq!(guard_ids(&write), ["f-write"]);
 }

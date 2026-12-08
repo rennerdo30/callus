@@ -8,7 +8,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use callus_core::{CliKind, OsKind, ShellKind, ToolEvent, ToolPhase};
+use callus_core::{
+    CliKind, OsKind, SHELL_TOOL, SHELL_TOOL_ALIASES, ShellKind, ToolEvent, ToolPhase,
+};
 use callus_store::IngestOutcome;
 use clap::ValueEnum;
 use regex::Regex;
@@ -442,12 +444,12 @@ fn extract_command(val: Option<&Value>) -> Option<String> {
     None
 }
 
-pub(crate) fn normalize_tool_name(raw: &str) -> String {
-    match raw.to_ascii_lowercase().as_str() {
-        "bash" | "sh" | "pwsh" | "powershell" | "cmd" | "shell" | "run_command" | "exec" => {
-            "shell".to_owned()
-        }
-        other => other.to_owned(),
+fn normalize_tool_name(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if SHELL_TOOL_ALIASES.contains(&lower.as_str()) {
+        SHELL_TOOL.to_owned()
+    } else {
+        lower
     }
 }
 

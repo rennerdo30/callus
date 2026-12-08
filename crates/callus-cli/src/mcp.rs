@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    adapters::{normalize_tool_name, now_iso_utc},
+    adapters::now_iso_utc,
     export::{ExportCandidate, ExportScope, collect_candidates},
     hook::{configured_dims, resolve_db_path},
 };
@@ -269,11 +269,7 @@ impl CallusMcpServer {
         Parameters(req): Parameters<ReportRequest>,
     ) -> Result<Json<ReportResponse>, String> {
         let now = now_iso_utc();
-        // Same normalization as hook events (`Bash` -> `shell`), so reported guards match.
-        let tool_name = req
-            .tool_name
-            .as_deref()
-            .map_or_else(|| "shell".to_owned(), normalize_tool_name);
+        let tool_name = req.tool_name.unwrap_or_else(|| "shell".to_owned());
         let scrubbed_err = self.scrubber.scrub_text(&req.error_text).scrubbed;
         let scrubbed_summary = self.scrubber.scrub_text(&req.fix_summary).scrubbed;
         let before = req

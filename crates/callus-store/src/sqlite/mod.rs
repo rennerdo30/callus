@@ -15,7 +15,8 @@ use std::{
 
 use async_trait::async_trait;
 use callus_core::{
-    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, Scope,
+    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode,
+    SHELL_TOOL_ALIASES, Scope,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -623,6 +624,8 @@ impl KnowledgeStore for SqliteStore {
         let ctx_os = ctx.map(|c| c.os.as_str());
         let ctx_shell = ctx.map(|c| c.shell.as_str());
         let ctx_tool = ctx.map(|c| c.tool_name.clone());
+        // Patterns reported before tool names were normalized may say `Bash` for `shell`.
+        let shell_aliases = serde_json::to_string(SHELL_TOOL_ALIASES)?;
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT f.id, f.summary, f.fix_type, f.pattern_before, f.pattern_after, \
@@ -650,17 +653,25 @@ impl KnowledgeStore for SqliteStore {
                        OR NOT EXISTS ( \
                            SELECT 1 \
                            FROM graph_edges r \
-                           JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
+                           JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
                            WHERE r.edge_type = 'RESOLVED_BY' \
                              AND r.dst_id = ('fix:' || f.id) \
+                             AND r.src_id LIKE 'err:%' \
                        ) \
                        OR EXISTS ( \
                            SELECT 1 \
                            FROM graph_edges r \
-                           JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
+                           JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
                            WHERE r.edge_type = 'RESOLVED_BY' \
                              AND r.dst_id = ('fix:' || f.id) \
-                             AND p.tool_name = ?4 \
+                             AND r.src_id LIKE 'err:%' \
+                             AND ( \
+                                 lower(p.tool_name) = ?4 \
+                                 OR ( \
+                                     ?4 IN (SELECT value FROM json_each(?5)) \
+                                     AND lower(p.tool_name) IN (SELECT value FROM json_each(?5)) \
+                                 ) \
+                             ) \
                              AND ( \
                                  NOT EXISTS ( \
                                      SELECT 1 \
@@ -681,9 +692,10 @@ impl KnowledgeStore for SqliteStore {
                    ) \
                  ORDER BY CASE f.status WHEN 'verified' THEN 0 ELSE 1 END, f.updated_at DESC",
             )?;
-            let rows = stmt.query_map(params![repo, ctx_os, ctx_shell, ctx_tool], |row| {
-                Ok(row_to_fix(row))
-            })?;
+            let rows = stmt.query_map(
+                params![repo, ctx_os, ctx_shell, ctx_tool, shell_aliases],
+                |row| Ok(row_to_fix(row)),
+            )?;
             rows.map(|r| r?).collect()
         })
         .await

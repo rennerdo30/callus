@@ -12,7 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use callus_core::{
-    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode, Scope,
+    EdgeType, EmbeddingStatus, Episode, ErrorPattern, Fix, FixStatus, GraphEdge, GraphNode,
+    SHELL_TOOL_ALIASES, Scope,
 };
 use sqlx::{
     PgPool, Row as _,
@@ -554,17 +555,25 @@ impl KnowledgeStore for PgStore {
                    OR NOT EXISTS ( \
                        SELECT 1 \
                        FROM graph_edges r \
-                       JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
+                       JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
                        WHERE r.edge_type = 'RESOLVED_BY' \
                          AND r.dst_id = ('fix:' || f.id) \
+                         AND r.src_id LIKE 'err:%' \
                    ) \
                    OR EXISTS ( \
                        SELECT 1 \
                        FROM graph_edges r \
-                       JOIN error_patterns p ON r.src_id = ('err:' || p.id) \
+                       JOIN error_patterns p ON p.id = substr(r.src_id, length('err:') + 1) \
                        WHERE r.edge_type = 'RESOLVED_BY' \
                          AND r.dst_id = ('fix:' || f.id) \
-                         AND p.tool_name = $4::text \
+                         AND r.src_id LIKE 'err:%' \
+                         AND ( \
+                             lower(p.tool_name) = $4::text \
+                             OR ( \
+                                 $4::text = ANY($5::text[]) \
+                                 AND lower(p.tool_name) = ANY($5::text[]) \
+                             ) \
+                         ) \
                          AND ( \
                              NOT EXISTS ( \
                                  SELECT 1 \
@@ -589,6 +598,8 @@ impl KnowledgeStore for PgStore {
         .bind(ctx.map(|c| c.os.as_str()))
         .bind(ctx.map(|c| c.shell.as_str()))
         .bind(ctx.map(|c| c.tool_name.as_str()))
+        // Patterns reported before tool names were normalized may say `Bash` for `shell`.
+        .bind(SHELL_TOOL_ALIASES)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_fix).collect()
