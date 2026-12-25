@@ -592,16 +592,8 @@ pub(crate) fn run(args: Args) -> Result<(), CallusError> {
         ..ScrubberConfig::default()
     })?;
 
-    let server = CallusMcpServer::new(
-        Arc::new(LearningEngine::new(
-            Arc::clone(&store),
-            EngineConfig::default(),
-        )),
-        Arc::clone(&embedder),
-        Arc::new(scrubber),
-    );
-
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|source| CallusError::Io {
@@ -610,9 +602,20 @@ pub(crate) fn run(args: Args) -> Result<(), CallusError> {
         })?;
 
     rt.block_on(async move {
-        if embedder.is_enabled() {
-            crate::worker::spawn_worker(store, embedder, 60);
-        }
+        let embedder = if embed_cfg.provider == callus_core::EmbeddingProvider::Local {
+            crate::shared_model::start(&db_path, Arc::clone(&store), embedder)
+                .unwrap_or_else(|_| Arc::new(callus_core::NoopEmbedder::new(dims)))
+        } else {
+            if embedder.is_enabled() {
+                crate::worker::spawn_worker(Arc::clone(&store), Arc::clone(&embedder), 60);
+            }
+            embedder
+        };
+        let server = CallusMcpServer::new(
+            Arc::new(LearningEngine::new(store, EngineConfig::default())),
+            embedder,
+            Arc::new(scrubber),
+        );
         let running = server
             .serve(rmcp::transport::stdio())
             .await

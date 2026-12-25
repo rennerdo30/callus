@@ -13,6 +13,8 @@ name = "callus"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
+getrandom = "0.4"
 axum.workspace = true
 callus-core.workspace = true
 callus-store.workspace = true

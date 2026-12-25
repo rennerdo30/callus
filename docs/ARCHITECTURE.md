@@ -98,8 +98,8 @@ A **single Rust binary** (`callus`) powers every component:
 Callus never embeds a heavy local GPU stack. Embeddings are configured purely via environment variables:
 
 ```env
-# Required for vector search; omit or set EMBEDDING_PROVIDER=none for pure BM25 + Graph mode
-EMBEDDING_PROVIDER=openai-compatible   # "openai-compatible" | "none"
+# Example remote configuration. Use "none" for BM25 + graph only.
+EMBEDDING_PROVIDER=openai-compatible   # "auto" | "local" | "openai-compatible" | "none"
 EMBEDDING_URL=http://llama-host:8081/v1/embeddings
 EMBEDDING_MODEL=bge-small-en-v1.5      # Sent in JSON payload (or ignored by single-model llama-server)
 EMBEDDING_DIMS=384                     # Must match vector column dimension (e.g. 384, 768, 1024)
@@ -107,8 +107,16 @@ EMBEDDING_API_KEY=                     # Optional Bearer token
 EMBEDDING_TIMEOUT_MS=1500              # Strict timeout so hooks/queries never stall
 ```
 
+In auto mode, Callus uses the configured endpoint when present and otherwise
+selects the CPU model on supported hardware. Stdio MCP sessions using the
+same database and local model directory elect one process to run inference
+and consolidation. The other sessions send scrubbed inputs over a Windows
+named pipe or Unix domain socket. The OS releases the file lock on exit,
+so a remaining session can take over. No additional daemon is required.
+Register the stdio server once per client, either in the CLI or its host.
+
 **Graceful degradation rules:**
-1. If `EMBEDDING_URL` is unset or unreachable, Callus **never fails a hook or search**—it falls back seamlessly to `BM25/FTS + normalized error-signature hash + knowledge graph`.
+1. When embeddings are disabled or unavailable, searches use BM25/FTS, normalized signatures and the knowledge graph.
 2. Unembedded patterns are marked `embedding_status = 'pending'` and backfilled asynchronously by the background worker once `llama.cpp` is reachable.
 3. Dimension mismatches are caught at startup with a clear actionable error (never silent corruption).
 

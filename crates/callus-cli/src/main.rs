@@ -10,6 +10,7 @@ mod mcp;
 mod pack;
 mod scrub_test;
 mod server;
+mod shared_model;
 mod sync;
 mod ui;
 mod worker;

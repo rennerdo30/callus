@@ -291,10 +291,12 @@ name = "callus-cli"
 version = "0.2.2"
 dependencies = [
  "assert_cmd",
+ "async-trait",
  "axum",
  "callus-core",
  "callus-store",
  "clap",
+ "getrandom 0.4.3",
  "mime_guess",
  "regex",
  "reqwest",
