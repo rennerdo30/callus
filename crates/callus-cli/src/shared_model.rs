@@ -92,13 +92,6 @@ fn participate(
                 Err(fs::TryLockError::Error(_)) => return,
             }
         }
-        // Hold the lock across listener restarts. Followers never call the model.
-        let serve = async {
-            loop {
-                let _ = listen(&base, &model).await;
-                sleep(Duration::from_millis(250)).await;
-            }
-        };
         let worker = async {
             loop {
                 crate::worker::consolidate_once(
@@ -111,7 +104,13 @@ fn participate(
                 sleep(Duration::from_secs(60)).await;
             }
         };
-        tokio::join!(serve, worker);
+        // A failed listener or stalled model must yield to a healthy follower.
+        tokio::select! {
+            _ = listen(&base, &model) => {},
+            () = worker => {},
+        }
+        let _ = fs::write(base.with_extension("key"), []);
+
         drop(lock);
     });
     Ok((client, host))
@@ -141,7 +140,7 @@ async fn handle(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     model: &Arc<dyn Embedder>,
     key: &[u8; 32],
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let texts: Vec<String> = timeout(WAIT, async {
         let mut proof = [0; 16];
         stream.read_exact(&mut proof).await?;
@@ -155,7 +154,15 @@ async fn handle(
     if texts.len() > 32 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let result = model.embed_batch_strict(&texts).await.ok();
+    let Ok(result) = timeout(
+        Duration::from_secs(if cfg!(test) { 1 } else { 25 }),
+        model.embed_batch_strict(&texts),
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    let result = result.ok();
     timeout(
         WAIT,
         write_frame(&mut stream, &serde_json::to_vec(&result)?),
@@ -163,7 +170,7 @@ async fn handle(
     .await??;
     // Keep the Windows server pipe open until the client drains the response.
     timeout(WAIT, stream.read_u8()).await??;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -196,7 +203,9 @@ async fn listen(base: &Path, model: &Arc<dyn Embedder>) -> io::Result<()> {
         };
         #[cfg(unix)]
         let stream = listener.accept().await?.0;
-        let _ = handle(stream, model, &key).await;
+        if matches!(handle(stream, model, &key).await, Ok(false)) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
     }
 }
 
@@ -219,15 +228,23 @@ async fn connect(base: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Unpin 
 
 impl Client {
     async fn request(&self, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
-        let mut stream = timeout(Duration::from_secs(10), async {
+        let mut stream = timeout(Duration::from_millis(1500), async {
             loop {
                 if let Ok(stream) = connect(&self.base).await {
-                    break stream;
+                    break Ok::<_, io::Error>(stream);
+                }
+                if self
+                    .base
+                    .with_extension("key")
+                    .metadata()
+                    .is_ok_and(|m| m.len() == 0)
+                {
+                    return Err(io::Error::other("local listener unavailable"));
                 }
                 sleep(Duration::from_millis(50)).await;
             }
         })
-        .await?;
+        .await??;
         write_frame(&mut stream, &serde_json::to_vec(texts)?).await?;
         let result: Option<Vec<Vec<f32>>> =
             serde_json::from_slice(&read_frame(&mut stream).await?)?;
@@ -284,6 +301,9 @@ mod tests {
             Ok(Some(vec![self.0; 384]))
         }
         async fn embed_batch_strict(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            if texts.first().is_some_and(|t| t == "stall") {
+                std::future::pending::<()>().await;
+            }
             Ok(vec![vec![self.0; 384]; texts.len()])
         }
     }
@@ -301,11 +321,26 @@ mod tests {
         let (one, two) = tokio::join!(a.embed("one"), b.embed("two"));
         assert_eq!(one?, Some(vec![1.0; 384]));
         assert_eq!(two?, Some(vec![1.0; 384]));
-        leader.abort();
-        let _ = leader.await;
+        assert!(b.embed("stall").await?.is_none());
+        timeout(Duration::from_secs(3), leader).await??;
+        sleep(Duration::from_millis(650)).await;
         assert_eq!(b.embed("takeover").await?, Some(vec![2.0; 384]));
         follower.abort();
         let _ = follower.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_listener_degrades_immediately() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("missing");
+        fs::write(base.with_extension("key"), [])?;
+        let client = Client { base, dims: 384 };
+        assert!(
+            timeout(Duration::from_millis(250), client.request(&[]))
+                .await?
+                .is_err()
+        );
         Ok(())
     }
 
